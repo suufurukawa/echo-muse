@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.PlaybackParams
 import jp.nuits.echomuse.protocol.RealtimeVoiceCall
 import jp.nuits.echomuse.protocol.VoicePcmSink
 import java.nio.ByteBuffer
@@ -17,6 +18,10 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+object PlaybackSpeed {
+    @Volatile var value: Float = 1.0f
+}
 
 object EarconPlayer {
     private const val SAMPLE_RATE = RealtimeVoiceCall.SAMPLE_RATE // 24000 Hz
@@ -178,11 +183,16 @@ class AndroidPcm24kTrack : VoicePcmSink {
         .setBufferSizeInBytes(queueCapacityBytes)
         .setTransferMode(AudioTrack.MODE_STREAM)
         .build()
-        .apply { play() }
+        .apply {
+            try {
+                playbackParams = PlaybackParams().setSpeed(PlaybackSpeed.value).setPitch(1.0f)
+            } catch (_: Exception) {
+            }
+            play()
+        }
 
     private val writtenSamples = AtomicLong(0L)
     private var lastHeadUnsigned = 0L
-    private var headWrapOffset = 0L
 
     private fun playedSamplesLocked(): Long {
         if (released.get()) return writtenSamples.get()
