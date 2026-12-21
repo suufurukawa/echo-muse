@@ -709,12 +709,12 @@ class MainActivity : Activity() {
         isClickable = true
         powerSaveClock = label("", 120).apply {
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
-            setTextColor(0x66FFFFFF)
+            setTextColor(0xB3FFFFFF)
         }
         place(powerSaveClock, 0, 120, 960, 150)
-        powerSaveDate = label("", 30).apply { setTextColor(0x55FFFFFF) }
+        powerSaveDate = label("", 30).apply { setTextColor(0x99FFFFFF) }
         place(powerSaveDate, 0, 278, 960, 46)
-        powerSaveNote = label("", 26).apply { setTextColor(0x77FFFFFF) }
+        powerSaveNote = label("", 26).apply { setTextColor(0xCCFFFFFF) }
         place(powerSaveNote, 0, 340, 960, 44)
         setOnClickListener { onPowerSaveTap() }
         setOnLongClickListener {
@@ -733,8 +733,9 @@ class MainActivity : Activity() {
         val st = EchoMuseRuntime.state.value
         when {
             st.nightMemoRecording -> Unit
-            st.phoneLockActive -> Unit // disconnected: tap must not start anything
-            st.nightModeActive -> EchoMuseRuntime.startVoiceCall() // starts memo recording
+            st.phoneLockActive && !st.phoneLockGraceActive -> Unit // disconnected
+            // Build #10: night tap returns to standby; memo is Hey Muse only.
+            st.nightModeActive -> EchoMuseRuntime.wakeFromNightTap()
             else -> EchoMuseRuntime.noteUserActivity() // wake from idle power save
         }
     }
@@ -973,7 +974,7 @@ class MainActivity : Activity() {
             }
         }
         val idle = row("省エネ画面まで")
-        idleButtons = mapOf(5 to "5分", 10 to "10分", 15 to "15分", 30 to "30分")
+        idleButtons = mapOf(0 to "なし", 5 to "5分", 10 to "10分", 15 to "15分", 30 to "30分")
             .mapValues { (minutes, name) ->
                 idle.option(name) { EchoMuseRuntime.setIdleTimeoutMin(minutes) }
             }
@@ -1121,7 +1122,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private var lastAppliedDimBrightness: Boolean? = null
+    private var lastAppliedBrightnessKey: Int = -1
     private var lastRenderedStage: ScreenStage? = null
 
     private fun renderState(st: EchoMuseUiState) {
@@ -1140,14 +1141,27 @@ class MainActivity : Activity() {
         }
         val showPowerSave = stage == ScreenStage.STANDBY &&
             settingsOverlay.visibility != View.VISIBLE &&
-            (st.phoneLockActive || st.idlePowerSave || st.nightModeActive ||
+            (((st.phoneLockActive && !st.phoneLockGraceActive) || st.idlePowerSave ||
+                (st.nightModeActive && !st.nightWakeOverride)) ||
                 st.nightMemoRecording || st.nightMemoNotice)
         val applyLowBrightness = (st.nightDimEnabled || showPowerSave) && stage != ScreenStage.CALL
-        dimScrimView.visibility = if (applyLowBrightness) View.VISIBLE else View.GONE
-        if (lastAppliedDimBrightness != applyLowBrightness) {
-            lastAppliedDimBrightness = applyLowBrightness
+        // Build #10: the black scrim over the already-dim power-save clock
+        // made it pitch black; use it only for the manual moon dim.
+        dimScrimView.visibility =
+            if (st.nightDimEnabled && !showPowerSave && stage != ScreenStage.CALL) View.VISIBLE else View.GONE
+        val brightnessKey = when {
+            showPowerSave && stage != ScreenStage.CALL -> 2
+            applyLowBrightness -> 1
+            else -> 0
+        }
+        if (lastAppliedBrightnessKey != brightnessKey) {
+            lastAppliedBrightnessKey = brightnessKey
             val lp = window.attributes
-            lp.screenBrightness = if (applyLowBrightness) 0.02f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            lp.screenBrightness = when (brightnessKey) {
+                2 -> 0.06f // power-save clock dimly visible, like moon dim
+                1 -> 0.02f
+                else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            }
             window.attributes = lp
         }
 

@@ -153,6 +153,9 @@ data class EchoMuseUiState(
     val nightMemoRecording: Boolean = false,
     val nightMemoNotice: Boolean = false,
     val pendingNightMemoCount: Int = 0,
+    // Build #10: grace after registration, night tap wake override.
+    val phoneLockGraceActive: Boolean = false,
+    val nightWakeOverride: Boolean = false,
     val videoCallEnabled: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
     val liveVideoActive: Boolean = false,
@@ -190,7 +193,7 @@ data class EchoMuseUiState(
     /** Settings may only change while the registered phone is connected
      *  (or before any phone has been registered, for first-time setup). */
     val settingsLocked: Boolean
-        get() = phoneLockActive
+        get() = phoneLockActive && !phoneLockGraceActive
 }
 
 @SuppressLint("StaticFieldLeak")
@@ -310,6 +313,13 @@ object EchoMuseRuntime {
     private var aclReceiver: BroadcastReceiver? = null
     private var nightVolumeSaved: Int = -1
     private var memoDeliveryInProgress: Boolean = false
+        set(value) {
+            field = value
+            // Build #10: night memo delivery must not play the reply aloud.
+            jp.nuits.echomuse.audio.SilentPlayback.enabled = value
+        }
+    @Volatile
+    private var phoneLockGraceUntilElapsedMs: Long = 0L
     private var lastMemoDeliveryAttemptElapsedMs: Long = 0L
 
     // Night memo capture state (guarded by memoLock).
@@ -320,6 +330,13 @@ object EchoMuseRuntime {
     private var memoHeardSpeech: Boolean = false
 
     private fun prefs() = appContext?.getSharedPreferences("echo_muse", Context.MODE_PRIVATE)
+
+    /** Build #10: tapping the night screen returns to standby; memo
+     *  recording at night starts only from "Hey Muse". */
+    fun wakeFromNightTap() {
+        _state.update { it.copy(nightWakeOverride = true) }
+        noteUserActivity()
+    }
 
     fun noteUserActivity() {
         lastActivityElapsedMs = SystemClock.elapsedRealtime()
@@ -369,8 +386,16 @@ object EchoMuseRuntime {
             ?.putString("registered_phone_address", address)
             ?.putString("registered_phone_name", name)
             ?.apply()
+        // Build #10 safety: for 10 minutes after registration (or until the
+        // phone is first detected as connected), settings stay unlocked and
+        // the power-save screen does not take over, so a detection failure
+        // cannot lock the user out.
+        phoneLockGraceUntilElapsedMs = SystemClock.elapsedRealtime() + 10 * 60_000L
         _state.update {
-            it.copy(phoneRegistered = true, registeredPhoneName = name, phoneConnected = false)
+            it.copy(
+                phoneRegistered = true, registeredPhoneName = name,
+                phoneConnected = false, phoneLockGraceActive = true,
+            )
         }
         refreshPhoneConnection()
         noteUserActivity()
@@ -384,15 +409,19 @@ object EchoMuseRuntime {
             ?.remove("registered_phone_address")
             ?.remove("registered_phone_name")
             ?.apply()
+        phoneLockGraceUntilElapsedMs = 0L
         _state.update {
-            it.copy(phoneRegistered = false, registeredPhoneName = "", phoneConnected = false)
+            it.copy(
+                phoneRegistered = false, registeredPhoneName = "",
+                phoneConnected = false, phoneLockGraceActive = false,
+            )
         }
         noteUserActivity()
     }
 
     fun setIdleTimeoutMin(minutes: Int) {
         if (_state.value.settingsLocked) return
-        val value = minutes.coerceIn(1, 120)
+        val value = minutes.coerceIn(0, 120) // 0 = never (build #10)
         prefs()?.edit()?.putInt("idle_timeout_min", value)?.apply()
         _state.update { it.copy(idleTimeoutMin = value) }
         noteUserActivity()
@@ -435,6 +464,8 @@ object EchoMuseRuntime {
                 BluetoothProfile.HEADSET,
                 BluetoothProfile.HID_DEVICE,
                 BluetoothProfile.GATT,
+                11, // A2DP_SINK (build #10: phone connects as A2DP sink)
+                12, // AVRCP_CONTROLLER (build #10)
             )
             profiles.any { profile ->
                 try {
@@ -455,7 +486,13 @@ object EchoMuseRuntime {
         if (_state.value.phoneConnected != connected) {
             Log.i(TAG, "Registered phone connected=$connected")
             _state.update { it.copy(phoneConnected = connected) }
-            if (connected) noteUserActivity()
+            if (connected) {
+                phoneLockGraceUntilElapsedMs = 0L
+                if (_state.value.phoneLockGraceActive) {
+                    _state.update { it.copy(phoneLockGraceActive = false) }
+                }
+                noteUserActivity()
+            }
         }
     }
 
@@ -516,6 +553,19 @@ object EchoMuseRuntime {
 
     private fun evaluatePresenceAndModes() {
         refreshPhoneConnection()
+        if (_state.value.phoneLockGraceActive &&
+            SystemClock.elapsedRealtime() >= phoneLockGraceUntilElapsedMs
+        ) {
+            _state.update { it.copy(phoneLockGraceActive = false) }
+        }
+        if (_state.value.nightWakeOverride) {
+            val wakeMin = _state.value.idleTimeoutMin.takeIf { it > 0 } ?: 10
+            if (!_state.value.nightModeActive ||
+                SystemClock.elapsedRealtime() - lastActivityElapsedMs >= wakeMin * 60_000L
+            ) {
+                _state.update { it.copy(nightWakeOverride = false) }
+            }
+        }
         val st = _state.value
         val night = isNightNow()
         if (night != st.nightModeActive) {
@@ -525,7 +575,7 @@ object EchoMuseRuntime {
             if (night) {
                 // Entering night mode counts as inactivity for the power-save screen.
                 lastActivityElapsedMs = SystemClock.elapsedRealtime() -
-                    st.idleTimeoutMin * 60_000L
+                    (st.idleTimeoutMin.takeIf { it > 0 } ?: 10) * 60_000L
             } else {
                 noteUserActivity()
                 maybeDeliverNightMemos()
@@ -533,6 +583,7 @@ object EchoMuseRuntime {
         }
         val idle = !isCallActive &&
             !_state.value.nightMemoRecording &&
+            _state.value.idleTimeoutMin > 0 &&
             SystemClock.elapsedRealtime() - lastActivityElapsedMs >=
             _state.value.idleTimeoutMin * 60_000L
         if (idle != _state.value.idlePowerSave) {

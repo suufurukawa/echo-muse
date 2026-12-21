@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.util.Log
 import jp.nuits.echomuse.protocol.RealtimeVoiceCall
 import jp.nuits.echomuse.protocol.VoicePcmSink
 import java.io.ByteArrayOutputStream
@@ -22,6 +23,12 @@ import kotlin.math.sqrt
 
 object PlaybackSpeed {
     @Volatile var value: Float = 1.0f
+}
+
+/** Build #10: while enabled, reply audio is discarded instead of played
+ *  (night memo delivery must not speak the reply aloud). */
+object SilentPlayback {
+    @Volatile var enabled: Boolean = false
 }
 
 object EarconPlayer {
@@ -393,8 +400,12 @@ class AndroidPcm24kTrack : VoicePcmSink {
             (pendingSamples * 2L).coerceAtMost(queueCapacityBytes.toLong()).toInt()
         }
 
+    private var lastDiagLogMs: Long = 0L
+    private var diagFlushCount: Int = 0
+
     override fun writePcm(pcm: ByteArray): Int {
         if (pcm.isEmpty() || released.get()) return queuedBytes
+        if (SilentPlayback.enabled) return 0 // discard reply audio silently
         val genAtStart = flushGeneration.get()
         synchronized(writeLock) {
             if (released.get() || flushGeneration.get() != genAtStart) return queuedBytes
@@ -426,6 +437,29 @@ class AndroidPcm24kTrack : VoicePcmSink {
                 } catch (_: Exception) {
                 }
             }
+            // Build #10 diagnostic log (throttled to 1/sec): where does
+            // non-1.0x audio disappear?
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastDiagLogMs >= 1000L) {
+                lastDiagLogMs = nowMs
+                var sumSq = 0.0
+                var i = 0
+                while (i + 1 < outPcm.size) {
+                    val v = ((outPcm[i + 1].toInt() shl 8) or (outPcm[i].toInt() and 0xFF)).toShort().toDouble()
+                    sumSq += v * v
+                    i += 2
+                }
+                val samples = (outPcm.size / 2).coerceAtLeast(1)
+                val rms = kotlin.math.sqrt(sumSq / samples).toInt()
+                Log.i(
+                    "EchoMuse",
+                    "DiagPlayback speed=$speed in=${pcm.size} out=${outPcm.size} " +
+                        "written=$offset rms=$rms queued=$queuedBytes " +
+                        "playState=${try { track.playState } catch (_: Exception) { -1 }} " +
+                        "volume=${try { track.volume } catch (_: Exception) { -1f }} " +
+                        "flushes=$diagFlushCount",
+                )
+            }
         }
         return queuedBytes
     }
@@ -433,7 +467,9 @@ class AndroidPcm24kTrack : VoicePcmSink {
     override fun flushPcm(): Int {
         if (released.get()) return 0
         flushGeneration.incrementAndGet()
+        diagFlushCount++
         val discarded = queuedBytes
+        Log.i("EchoMuse", "DiagPlayback flush discarded=$discarded count=$diagFlushCount")
         // Pause outside writeLock first so any in-flight WRITE_BLOCKING unblocks immediately.
         try {
             track.pause()
