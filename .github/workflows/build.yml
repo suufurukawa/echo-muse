@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - '.github/workflows/build.yml'
+      - 'app/src/main/AndroidManifest.xml'
 jobs:
   build:
     runs-on: ubuntu-latest
