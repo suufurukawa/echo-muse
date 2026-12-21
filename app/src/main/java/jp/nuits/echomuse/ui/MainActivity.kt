@@ -314,6 +314,7 @@ class MainActivity : Activity() {
     private lateinit var wakeSwitch: android.widget.Switch
     private lateinit var modeButtons: List<TextView>
     private lateinit var sensitivityButtons: Map<WakeSensitivity, TextView>
+    private lateinit var speedButtons: Map<Float, TextView>
 
     private var userScrolledUp = false
     private var lastAutoScrollResetJob: Job? = null
@@ -876,14 +877,19 @@ class MainActivity : Activity() {
             WakeSensitivity.HIGH to "高").mapValues { (level, name) ->
             sensitivity.option(name) { EchoMuseRuntime.setWakeSensitivity(level) }
         }
-        val pairing = row("Bluetooth ペアリング", 304)
+        val speed = row("読み上げ速度", 304)
+        speedButtons = mapOf(0.8f to "0.8倍", 1.0f to "1.0倍", 1.25f to "1.25倍",
+                             1.5f to "1.5倍", 2.0f to "2.0倍").mapValues { (value, name) ->
+            speed.option(name) { EchoMuseRuntime.setPlaybackSpeed(value) }
+        }
+        val pairing = row("Bluetooth ペアリング", 378)
         pairStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
         pairing.addView(pairStatus)
         pairing.option("再ペアリング") {
             overlay.visibility = View.GONE
             EchoMuseRuntime.openSetupStep(2)
         }
-        val token = row("SDKトークン", 378)
+        val token = row("SDKトークン", 452)
         tokenStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
         token.addView(tokenStatus)
         token.option("変更") {
@@ -1230,6 +1236,7 @@ class MainActivity : Activity() {
         }
         wakeSwitch.isChecked = st.wakeWordEnabled
         sensitivityButtons.forEach { (level, button) -> button.selectOption(level == st.wakeSensitivity) }
+        speedButtons.forEach { (value, button) -> button.selectOption(value == st.playbackSpeed) }
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         tokenStatus.text = if (st.hasSdkToken) "登録済み" else "未登録"
         pairStatus.text = st.bleName + " ・ " + if (st.isPaired) st.linkStatusText else "未接続"
