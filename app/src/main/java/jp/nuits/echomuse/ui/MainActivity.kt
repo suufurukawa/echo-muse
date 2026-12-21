@@ -260,6 +260,10 @@ class MainActivity : Activity() {
     private lateinit var callContainer: FrameLayout
     private lateinit var setupContainer: FrameLayout
     private lateinit var settingsOverlay: FrameLayout
+    private lateinit var powerSaveOverlay: FrameLayout
+    private lateinit var powerSaveClock: TextView
+    private lateinit var powerSaveDate: TextView
+    private lateinit var powerSaveNote: TextView
 
     // Standby views
     private lateinit var micState: TextView
@@ -315,6 +319,12 @@ class MainActivity : Activity() {
     private lateinit var modeButtons: List<TextView>
     private lateinit var sensitivityButtons: Map<WakeSensitivity, TextView>
     private lateinit var speedButtons: Map<Float, TextView>
+    private lateinit var phoneStatus: TextView
+    private lateinit var idleButtons: Map<Int, TextView>
+    private lateinit var nightStartLabel: TextView
+    private lateinit var nightEndLabel: TextView
+    private lateinit var nightScreenButtons: Map<Boolean, TextView>
+    private lateinit var settingsLockNote: TextView
 
     private var userScrolledUp = false
     private var lastAutoScrollResetJob: Job? = null
@@ -346,7 +356,8 @@ class MainActivity : Activity() {
         clockJob = uiScope.launch {
             while (isActive) {
                 updateClockText()
-                walk.tick(standbyContainer.isShown && hasWindowFocus() && settingsOverlay.visibility != View.VISIBLE,
+                walk.tick(standbyContainer.isShown && hasWindowFocus() && settingsOverlay.visibility != View.VISIBLE &&
+                    powerSaveOverlay.visibility != View.VISIBLE,
                     EchoMuseRuntime.state.value.nightDimEnabled)
                 delay(1000L)
             }
@@ -522,6 +533,7 @@ class MainActivity : Activity() {
         setupContainer = buildSetupLayout()
         suspendedPanel = buildSuspendedLayout()
         settingsOverlay = buildSettingsOverlay()
+        powerSaveOverlay = buildPowerSaveLayout()
 
         perimeterView = PerimeterFrameView(this)
         dimScrimView = View(this).apply {
@@ -534,6 +546,7 @@ class MainActivity : Activity() {
         rootFrame.addView(callContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(setupContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(suspendedPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        rootFrame.addView(powerSaveOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(perimeterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         rootFrame.addView(dimScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -576,7 +589,12 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) walk.touch(true)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            walk.touch(true)
+            if (::powerSaveOverlay.isInitialized && powerSaveOverlay.visibility != View.VISIBLE) {
+                EchoMuseRuntime.noteUserActivity()
+            }
+        }
         val handled = super.dispatchTouchEvent(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             walk.touch(false)
@@ -681,6 +699,44 @@ class MainActivity : Activity() {
         }
         panel.place(talk, 40, 372, 438, 74)
         walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, brand))
+    }
+
+    // Build #9 power-save screen: dim clock/date/weekday only. Shown when the
+    // registered phone is disconnected, after idle timeout, and at night.
+    private fun buildPowerSaveLayout() = FrameLayout(this).apply {
+        visibility = View.GONE
+        setBackgroundColor(Color.BLACK)
+        isClickable = true
+        powerSaveClock = label("", 120).apply {
+            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+            setTextColor(0x66FFFFFF)
+        }
+        place(powerSaveClock, 0, 120, 960, 150)
+        powerSaveDate = label("", 30).apply { setTextColor(0x55FFFFFF) }
+        place(powerSaveDate, 0, 278, 960, 46)
+        powerSaveNote = label("", 26).apply { setTextColor(0x77FFFFFF) }
+        place(powerSaveNote, 0, 340, 960, 44)
+        setOnClickListener { onPowerSaveTap() }
+        setOnLongClickListener {
+            // Long-press opens settings when changes are allowed.
+            if (!EchoMuseRuntime.state.value.settingsLocked) {
+                renderSettings(EchoMuseRuntime.state.value)
+                settingsOverlay.visibility = View.VISIBLE
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun onPowerSaveTap() {
+        val st = EchoMuseRuntime.state.value
+        when {
+            st.nightMemoRecording -> Unit
+            st.phoneLockActive -> Unit // disconnected: tap must not start anything
+            st.nightModeActive -> EchoMuseRuntime.startVoiceCall() // starts memo recording
+            else -> EchoMuseRuntime.noteUserActivity() // wake from idle power save
+        }
     }
 
     private fun buildCallLayout() = FrameLayout(this).apply {
@@ -841,12 +897,33 @@ class MainActivity : Activity() {
         visibility = View.GONE
         isClickable = true
         place(label("設定", 30, true), 40, 28, 62, 54)
-        place(roundButton(R.drawable.ic_close, "閉じる") { overlay.visibility = View.GONE }, 866, 28, 54, 54)
-        fun row(title: String, y: Int): LinearLayout {
+        place(roundButton(R.drawable.ic_close, "閉じる") {
+            overlay.visibility = View.GONE
+            EchoMuseRuntime.noteUserActivity()
+            renderState(EchoMuseRuntime.state.value)
+        }, 866, 28, 54, 54)
+        val content = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 0, 40, 24)
+        }
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = true
+            addView(content, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+        place(scroll, 0, 82, 960, 398)
+        settingsLockNote = label("スマホが接続されていないため、設定は変更できません", 19, true).apply {
+            setTextColor(0xFFFFD38A.toInt())
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        content.addView(settingsLockNote, LinearLayout.LayoutParams(MATCH_PARENT, 48))
+        fun row(title: String): LinearLayout {
             val line = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
-            line.addView(label(title, 22).apply { gravity = Gravity.CENTER_VERTICAL }, LinearLayout.LayoutParams(0, 70, 1f))
-            place(line, 40, y, 880, 74)
-            if (y > 82) place(View(context).apply { setBackgroundColor(0x21FFFFFF) }, 40, y, 880, 1)
+            line.addView(label(title, 22).apply { gravity = Gravity.CENTER_VERTICAL },
+                LinearLayout.LayoutParams(0, 64, 1f))
+            content.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 68))
+            content.addView(View(context).apply { setBackgroundColor(0x21FFFFFF) },
+                LinearLayout.LayoutParams(MATCH_PARENT, 1))
             return line
         }
         fun LinearLayout.option(name: String, action: () -> Unit): TextView {
@@ -858,7 +935,7 @@ class MainActivity : Activity() {
             addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, 48).apply { marginStart = 14 })
             return button
         }
-        val modes = row("通話モード", 82)
+        val modes = row("通話モード")
         modeButtons = listOf("音声", "映像").mapIndexed { index, name ->
             modes.option(name) {
                 if (EchoMuseRuntime.state.value.videoCallEnabled != (index == 1)) EchoMuseRuntime.toggleVideoCallMode()
@@ -869,33 +946,101 @@ class MainActivity : Activity() {
             thumbTintList = android.content.res.ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
             switchMinWidth = 70
-            setOnClickListener { EchoMuseRuntime.setWakeWordEnabled(isChecked) }
+            setOnClickListener {
+                EchoMuseRuntime.setWakeWordEnabled(isChecked)
+                renderSettings(EchoMuseRuntime.state.value)
+            }
         }
-        row("「Hey Muse」で呼び出す", 156).addView(wakeSwitch, 80, 60)
-        val sensitivity = row("Hey Muse の感度", 230)
+        row("「Hey Muse」で呼び出す").addView(wakeSwitch, 80, 60)
+        val sensitivity = row("Hey Muse の感度")
         sensitivityButtons = mapOf(WakeSensitivity.LOW to "低", WakeSensitivity.DEFAULT to "標準",
             WakeSensitivity.HIGH to "高").mapValues { (level, name) ->
             sensitivity.option(name) { EchoMuseRuntime.setWakeSensitivity(level) }
         }
-        val speed = row("読み上げ速度", 304)
+        val speed = row("読み上げ速度")
         speedButtons = mapOf(0.8f to "0.8倍", 1.0f to "1.0倍", 1.25f to "1.25倍",
                              1.5f to "1.5倍", 2.0f to "2.0倍").mapValues { (value, name) ->
             speed.option(name) { EchoMuseRuntime.setPlaybackSpeed(value) }
         }
-        val pairing = row("Bluetooth ペアリング", 378)
+        val phone = row("スマホ登録")
+        phoneStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
+        phone.addView(phoneStatus)
+        phone.option("選択") { showPhonePickerDialog() }
+        phone.option("解除") {
+            if (!EchoMuseRuntime.state.value.settingsLocked) {
+                EchoMuseRuntime.clearPhoneRegistration()
+                renderSettings(EchoMuseRuntime.state.value)
+            }
+        }
+        val idle = row("省エネ画面まで")
+        idleButtons = mapOf(5 to "5分", 10 to "10分", 15 to "15分", 30 to "30分")
+            .mapValues { (minutes, name) ->
+                idle.option(name) { EchoMuseRuntime.setIdleTimeoutMin(minutes) }
+            }
+        val nightStart = row("夜間モード開始")
+        nightStart.option("−30分") {
+            EchoMuseRuntime.setNightStartMin(EchoMuseRuntime.state.value.nightStartMin - 30)
+        }
+        nightStartLabel = label("", 22, true).apply { setPadding(18, 0, 18, 0) }
+        nightStart.addView(nightStartLabel)
+        nightStart.option("+30分") {
+            EchoMuseRuntime.setNightStartMin(EchoMuseRuntime.state.value.nightStartMin + 30)
+        }
+        val nightEnd = row("夜間モード終了")
+        nightEnd.option("−30分") {
+            EchoMuseRuntime.setNightEndMin(EchoMuseRuntime.state.value.nightEndMin - 30)
+        }
+        nightEndLabel = label("", 22, true).apply { setPadding(18, 0, 18, 0) }
+        nightEnd.addView(nightEndLabel)
+        nightEnd.option("+30分") {
+            EchoMuseRuntime.setNightEndMin(EchoMuseRuntime.state.value.nightEndMin + 30)
+        }
+        val nightScreen = row("夜間の画面")
+        nightScreenButtons = mapOf(false to "薄く表示", true to "真っ黒")
+            .mapValues { (black, name) ->
+                nightScreen.option(name) { EchoMuseRuntime.setNightScreenBlack(black) }
+            }
+        val pairing = row("Bluetooth ペアリング")
         pairStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
         pairing.addView(pairStatus)
         pairing.option("再ペアリング") {
-            overlay.visibility = View.GONE
-            EchoMuseRuntime.openSetupStep(2)
+            if (!EchoMuseRuntime.state.value.settingsLocked) {
+                overlay.visibility = View.GONE
+                EchoMuseRuntime.openSetupStep(2)
+            }
         }
-        val token = row("SDKトークン", 452)
+        val token = row("SDKトークン")
         tokenStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
         token.addView(tokenStatus)
         token.option("変更") {
-            overlay.visibility = View.GONE
-            showTokenInputDialog()
+            if (!EchoMuseRuntime.state.value.settingsLocked) {
+                overlay.visibility = View.GONE
+                showTokenInputDialog()
+            }
         }
+    }
+
+    private fun showPhonePickerDialog() {
+        if (EchoMuseRuntime.state.value.settingsLocked) return
+        val devices = EchoMuseRuntime.bondedBluetoothDevices()
+        if (devices.isEmpty()) {
+            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("スマホ登録")
+                .setMessage("ペアリング済みのBluetoothデバイスがありません。先にスマホとペアリングしてください。")
+                .setPositiveButton("閉じる", null)
+                .show()
+            return
+        }
+        val names = devices.map { it.first }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("登録するスマホを選択")
+            .setItems(names) { _, which ->
+                val (name, address) = devices[which]
+                EchoMuseRuntime.registerPhone(name, address)
+                renderSettings(EchoMuseRuntime.state.value)
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
     }
 
     private fun showTokenInputDialog() {
@@ -960,6 +1105,10 @@ class MainActivity : Activity() {
         if (dateTextView.text.toString() != dateText) {
             dateTextView.text = dateText
         }
+        if (::powerSaveClock.isInitialized) {
+            if (powerSaveClock.text.toString() != timeText) powerSaveClock.text = timeText
+            if (powerSaveDate.text.toString() != dateText) powerSaveDate.text = dateText
+        }
     }
 
     private fun scheduleAutoScrollResume() {
@@ -989,7 +1138,11 @@ class MainActivity : Activity() {
                 lastLiveVideoH = 0
             }
         }
-        val applyLowBrightness = st.nightDimEnabled && stage != ScreenStage.CALL
+        val showPowerSave = stage == ScreenStage.STANDBY &&
+            settingsOverlay.visibility != View.VISIBLE &&
+            (st.phoneLockActive || st.idlePowerSave || st.nightModeActive ||
+                st.nightMemoRecording || st.nightMemoNotice)
+        val applyLowBrightness = (st.nightDimEnabled || showPowerSave) && stage != ScreenStage.CALL
         dimScrimView.visibility = if (applyLowBrightness) View.VISIBLE else View.GONE
         if (lastAppliedDimBrightness != applyLowBrightness) {
             lastAppliedDimBrightness = applyLowBrightness
@@ -1014,11 +1167,13 @@ class MainActivity : Activity() {
 
         val showSuspended = stage == ScreenStage.STANDBY && st.suspendedVmId != null
         suspendedPanel.visibility = if (showSuspended) View.VISIBLE else View.GONE
+        powerSaveOverlay.visibility = if (showPowerSave && !showSuspended) View.VISIBLE else View.GONE
+        if (showPowerSave && !showSuspended) renderPowerSave(st)
         standbyContainer.visibility = if (stage == ScreenStage.STANDBY && !showSuspended) View.VISIBLE else View.GONE
         callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
         setupContainer.visibility = if (stage == ScreenStage.SETUP) View.VISIBLE else View.GONE
 
-        if (stage != ScreenStage.STANDBY || showSuspended) walk.stop()
+        if (stage != ScreenStage.STANDBY || showSuspended || showPowerSave) walk.stop()
         // The live H.264 decoder and local avatar clips share the hardware decoder.
         if (stage == ScreenStage.SETUP || (stage == ScreenStage.CALL && st.videoCallEnabled)) releaseClip()
         ensureStillBitmapLoaded(st.avatarAssets)
@@ -1226,6 +1381,19 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun renderPowerSave(st: EchoMuseUiState) {
+        val blackNight = st.nightModeActive && st.nightScreenBlack &&
+            !st.nightMemoRecording && !st.nightMemoNotice
+        powerSaveClock.visibility = if (blackNight) View.INVISIBLE else View.VISIBLE
+        powerSaveDate.visibility = if (blackNight) View.INVISIBLE else View.VISIBLE
+        powerSaveNote.text = when {
+            st.nightMemoRecording -> "メモをどうぞ"
+            st.nightMemoNotice -> "メモしました"
+            else -> ""
+        }
+        updateClockText()
+    }
+
     private fun renderSettings(st: EchoMuseUiState) {
         fun TextView.selectOption(selected: Boolean) {
             if (tag == selected) return
@@ -1240,6 +1408,17 @@ class MainActivity : Activity() {
         modeButtons.forEachIndexed { i, button -> button.selectOption((i == 1) == st.videoCallEnabled) }
         tokenStatus.text = if (st.hasSdkToken) "登録済み" else "未登録"
         pairStatus.text = st.bleName + " ・ " + if (st.isPaired) st.linkStatusText else "未接続"
+        settingsLockNote.visibility = if (st.settingsLocked) View.VISIBLE else View.GONE
+        phoneStatus.text = if (st.phoneRegistered) {
+            st.registeredPhoneName + " ・ " + if (st.phoneConnected) "接続中" else "未接続"
+        } else {
+            "未登録"
+        }
+        idleButtons.forEach { (minutes, button) -> button.selectOption(minutes == st.idleTimeoutMin) }
+        nightScreenButtons.forEach { (black, button) -> button.selectOption(black == st.nightScreenBlack) }
+        fun fmt(minutes: Int) = "%d:%02d".format(minutes / 60, minutes % 60)
+        nightStartLabel.text = fmt(st.nightStartMin)
+        nightEndLabel.text = fmt(st.nightEndMin)
     }
 
     private fun stillCacheKey(assets: AvatarAssets): String? {

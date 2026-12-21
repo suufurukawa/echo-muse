@@ -160,6 +160,9 @@ private class WsolaTimeStretch {
         private const val SYNTH_HOP = 240
         private const val OVERLAP = WINDOW - SYNTH_HOP
         private const val TOLERANCE = 120
+        private const val COARSE_STEP = 4
+        private const val CORR_LEN = 120
+        private const val CORR_STEP = 2
     }
     private val window = FloatArray(WINDOW) { i ->
         (0.5 - 0.5 * cos(2.0 * PI * i / WINDOW)).toFloat()
@@ -185,7 +188,7 @@ private class WsolaTimeStretch {
     }
     fun process(pcm: ByteArray, speed: Float): ByteArray {
         append(pcm)
-        val out = ByteArrayOutputStream()
+        val out = ByteArrayOutputStream(pcm.size + SYNTH_HOP * 2)
         val analysisHop = SYNTH_HOP * speed.toDouble()
         while (true) {
             if (!started) {
@@ -240,32 +243,54 @@ private class WsolaTimeStretch {
         }
         prevStart = start
     }
+    // Lightweight similarity search (build #9): the original full search
+    // (241 candidates x 240 samples in Double per 10 ms segment) was too heavy
+    // for the Echo Show 5 (1st gen) debug build and starved the AudioTrack
+    // (underrun -> silence at every speed except 1.0x). This version searches
+    // coarse-to-fine (every 4th candidate, then the +-3 neighbourhood) and
+    // correlates only 60 decimated points (120 samples, step 2) in Float:
+    // about 1/14 of the original arithmetic.
     private fun findBestStart(nominal: Double): Int {
         val center = nominal.roundToInt()
-        var refEnergy = 0.0
-        for (i in 0 until OVERLAP) {
-            val ref = prevSegment[SYNTH_HOP + i].toDouble()
+        var refEnergy = 0f
+        var i = 0
+        while (i < CORR_LEN) {
+            val ref = prevSegment[SYNTH_HOP + i]
             refEnergy += ref * ref
+            i += CORR_STEP
         }
         var best = center
-        var bestScore = Double.NEGATIVE_INFINITY
-        for (cand in center - TOLERANCE..center + TOLERANCE) {
-            if (cand < 0) continue
-            var dot = 0.0
-            var candEnergy = 0.0
-            for (i in 0 until OVERLAP) {
-                val v = inBuf[cand + i].toDouble()
-                dot += prevSegment[SYNTH_HOP + i].toDouble() * v
+        var bestScore = Float.NEGATIVE_INFINITY
+        fun evaluate(cand: Int) {
+            if (cand < 0) return
+            var dot = 0f
+            var candEnergy = 0f
+            var j = 0
+            while (j < CORR_LEN) {
+                val v = inBuf[cand + j]
+                dot += prevSegment[SYNTH_HOP + j] * v
                 candEnergy += v * v
+                j += CORR_STEP
             }
             val denom = sqrt(candEnergy * refEnergy)
-            val corr = if (denom > 1.0) dot / denom else 0.0
+            val corr = if (denom > 1f) dot / denom else 0f
             val dist = if (cand > center) cand - center else center - cand
-            val score = corr - dist * 1e-6
+            val score = corr - dist * 1e-6f
             if (score > bestScore) {
                 bestScore = score
                 best = cand
             }
+        }
+        var cand = center - TOLERANCE
+        while (cand <= center + TOLERANCE) {
+            evaluate(cand)
+            cand += COARSE_STEP
+        }
+        var fine = best - (COARSE_STEP - 1)
+        val fineEnd = best + (COARSE_STEP - 1)
+        while (fine <= fineEnd) {
+            evaluate(fine)
+            fine += 1
         }
         return best
     }

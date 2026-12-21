@@ -9,6 +9,11 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -78,7 +83,9 @@ import jp.nuits.echomuse.wakeword.PreRollFrameBuffer
 import jp.nuits.echomuse.wakeword.WakeSensitivity
 import jp.nuits.echomuse.wakeword.WakeWordDetector
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.time.LocalDateTime
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -133,6 +140,19 @@ data class EchoMuseUiState(
     val hangupSeconds: Int = 0,
     val pinnedNotice: String = "",
     val nightDimEnabled: Boolean = false,
+    // Build #9: registered-phone presence lock, power save, scheduled night mode.
+    val phoneRegistered: Boolean = false,
+    val registeredPhoneName: String = "",
+    val phoneConnected: Boolean = false,
+    val idlePowerSave: Boolean = false,
+    val idleTimeoutMin: Int = 10,
+    val nightModeActive: Boolean = false,
+    val nightStartMin: Int = 23 * 60,
+    val nightEndMin: Int = 7 * 60,
+    val nightScreenBlack: Boolean = false,
+    val nightMemoRecording: Boolean = false,
+    val nightMemoNotice: Boolean = false,
+    val pendingNightMemoCount: Int = 0,
     val videoCallEnabled: Boolean = false,
     val avatarAssets: AvatarAssets = AvatarAssets(),
     val liveVideoActive: Boolean = false,
@@ -162,6 +182,15 @@ data class EchoMuseUiState(
 
     val effectiveSetupStep: Int
         get() = setupOverrideStep ?: if (!hasSdkToken) 1 else if (!isPaired) 2 else 3
+
+    /** True when a registered phone is required but not connected. */
+    val phoneLockActive: Boolean
+        get() = phoneRegistered && !phoneConnected
+
+    /** Settings may only change while the registered phone is connected
+     *  (or before any phone has been registered, for first-time setup). */
+    val settingsLocked: Boolean
+        get() = phoneLockActive
 }
 
 @SuppressLint("StaticFieldLeak")
@@ -272,6 +301,376 @@ object EchoMuseRuntime {
     private val preRollBuffer = PreRollFrameBuffer()
     private val detectorResetRequested = AtomicBoolean(false)
 
+    // ---- Build #9: phone presence lock / power save / night mode / night memo ----
+    @Volatile
+    private var registeredPhoneAddress: String = ""
+    @Volatile
+    private var lastActivityElapsedMs: Long = SystemClock.elapsedRealtime()
+    private var presenceLoopJob: Job? = null
+    private var aclReceiver: BroadcastReceiver? = null
+    private var nightVolumeSaved: Int = -1
+    private var memoDeliveryInProgress: Boolean = false
+    private var lastMemoDeliveryAttemptElapsedMs: Long = 0L
+
+    // Night memo capture state (guarded by memoLock).
+    private val memoLock = Any()
+    private var memoBuffer: ByteArrayOutputStream? = null
+    private var memoStartedElapsedMs: Long = 0L
+    private var memoLastLoudElapsedMs: Long = 0L
+    private var memoHeardSpeech: Boolean = false
+
+    private fun prefs() = appContext?.getSharedPreferences("echo_muse", Context.MODE_PRIVATE)
+
+    fun noteUserActivity() {
+        lastActivityElapsedMs = SystemClock.elapsedRealtime()
+        if (_state.value.idlePowerSave) {
+            _state.update { it.copy(idlePowerSave = false) }
+        }
+    }
+
+    private fun loadBuild9Settings(ctx: Context) {
+        val prefs = ctx.getSharedPreferences("echo_muse", Context.MODE_PRIVATE)
+        registeredPhoneAddress = prefs.getString("registered_phone_address", "") ?: ""
+        val phoneName = prefs.getString("registered_phone_name", "") ?: ""
+        _state.update {
+            it.copy(
+                phoneRegistered = registeredPhoneAddress.isNotEmpty(),
+                registeredPhoneName = phoneName,
+                idleTimeoutMin = prefs.getInt("idle_timeout_min", 10),
+                nightStartMin = prefs.getInt("night_start_min", 23 * 60),
+                nightEndMin = prefs.getInt("night_end_min", 7 * 60),
+                nightScreenBlack = prefs.getBoolean("night_screen_black", false),
+                pendingNightMemoCount = nightMemoFiles().size,
+            )
+        }
+    }
+
+    /** Bonded Bluetooth devices the user can register as their phone. */
+    fun bondedBluetoothDevices(): List<Pair<String, String>> {
+        val ctx = appContext ?: return emptyList()
+        return try {
+            val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = manager?.adapter ?: return emptyList()
+            @Suppress("MissingPermission")
+            adapter.bondedDevices.orEmpty().map { device ->
+                @Suppress("MissingPermission")
+                val name = try { device.name } catch (_: Exception) { null }
+                (name?.takeIf { it.isNotBlank() } ?: "Bluetoothデバイス") to device.address
+            }.sortedBy { it.first }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun registerPhone(name: String, address: String) {
+        if (_state.value.settingsLocked) return
+        registeredPhoneAddress = address
+        prefs()?.edit()
+            ?.putString("registered_phone_address", address)
+            ?.putString("registered_phone_name", name)
+            ?.apply()
+        _state.update {
+            it.copy(phoneRegistered = true, registeredPhoneName = name, phoneConnected = false)
+        }
+        refreshPhoneConnection()
+        noteUserActivity()
+    }
+
+    /** Clears the phone registration. Callable from settings (only while the
+     *  registered phone is connected) and from ADB via AdminCommandReceiver. */
+    fun clearPhoneRegistration() {
+        registeredPhoneAddress = ""
+        prefs()?.edit()
+            ?.remove("registered_phone_address")
+            ?.remove("registered_phone_name")
+            ?.apply()
+        _state.update {
+            it.copy(phoneRegistered = false, registeredPhoneName = "", phoneConnected = false)
+        }
+        noteUserActivity()
+    }
+
+    fun setIdleTimeoutMin(minutes: Int) {
+        if (_state.value.settingsLocked) return
+        val value = minutes.coerceIn(1, 120)
+        prefs()?.edit()?.putInt("idle_timeout_min", value)?.apply()
+        _state.update { it.copy(idleTimeoutMin = value) }
+        noteUserActivity()
+    }
+
+    fun setNightStartMin(minutes: Int) {
+        if (_state.value.settingsLocked) return
+        val value = ((minutes % (24 * 60)) + 24 * 60) % (24 * 60)
+        prefs()?.edit()?.putInt("night_start_min", value)?.apply()
+        _state.update { it.copy(nightStartMin = value) }
+        noteUserActivity()
+        evaluatePresenceAndModes()
+    }
+
+    fun setNightEndMin(minutes: Int) {
+        if (_state.value.settingsLocked) return
+        val value = ((minutes % (24 * 60)) + 24 * 60) % (24 * 60)
+        prefs()?.edit()?.putInt("night_end_min", value)?.apply()
+        _state.update { it.copy(nightEndMin = value) }
+        noteUserActivity()
+        evaluatePresenceAndModes()
+    }
+
+    fun setNightScreenBlack(black: Boolean) {
+        if (_state.value.settingsLocked) return
+        prefs()?.edit()?.putBoolean("night_screen_black", black)?.apply()
+        _state.update { it.copy(nightScreenBlack = black) }
+        noteUserActivity()
+    }
+
+    private fun isRegisteredPhoneConnected(): Boolean {
+        val address = registeredPhoneAddress
+        if (address.isEmpty()) return false
+        val ctx = appContext ?: return false
+        return try {
+            val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+                ?: return false
+            val profiles = intArrayOf(
+                BluetoothProfile.A2DP,
+                BluetoothProfile.HEADSET,
+                BluetoothProfile.HID_DEVICE,
+                BluetoothProfile.GATT,
+            )
+            profiles.any { profile ->
+                try {
+                    @Suppress("MissingPermission")
+                    manager.getConnectedDevices(profile).any { it.address == address }
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun refreshPhoneConnection() {
+        if (registeredPhoneAddress.isEmpty()) return
+        val connected = isRegisteredPhoneConnected()
+        if (_state.value.phoneConnected != connected) {
+            Log.i(TAG, "Registered phone connected=$connected")
+            _state.update { it.copy(phoneConnected = connected) }
+            if (connected) noteUserActivity()
+        }
+    }
+
+    private fun registerAclReceiver(ctx: Context) {
+        if (aclReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val device: BluetoothDevice? =
+                    intent?.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                if (device?.address != null && device.address == registeredPhoneAddress) {
+                    // Give the profile state a moment to settle, then re-check.
+                    scope.launch {
+                        delay(800L)
+                        refreshPhoneConnection()
+                    }
+                }
+            }
+        }
+        try {
+            val filter = IntentFilter().apply {
+                addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+                addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            }
+            ctx.registerReceiver(receiver, filter)
+            aclReceiver = receiver
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun isNightNow(now: LocalDateTime = LocalDateTime.now()): Boolean {
+        val start = _state.value.nightStartMin
+        val end = _state.value.nightEndMin
+        if (start == end) return false
+        val minute = now.hour * 60 + now.minute
+        return if (start < end) {
+            minute in start until end
+        } else {
+            minute >= start || minute < end
+        }
+    }
+
+    private fun applyNightVolume(night: Boolean) {
+        val ctx = appContext ?: return
+        try {
+            val audio = ctx.getSystemService(AudioManager::class.java) ?: return
+            if (night) {
+                if (nightVolumeSaved < 0) {
+                    nightVolumeSaved = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                }
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+            } else if (nightVolumeSaved >= 0) {
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, nightVolumeSaved, 0)
+                nightVolumeSaved = -1
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun evaluatePresenceAndModes() {
+        refreshPhoneConnection()
+        val st = _state.value
+        val night = isNightNow()
+        if (night != st.nightModeActive) {
+            Log.i(TAG, "Night mode active=$night")
+            _state.update { it.copy(nightModeActive = night) }
+            applyNightVolume(night)
+            if (night) {
+                // Entering night mode counts as inactivity for the power-save screen.
+                lastActivityElapsedMs = SystemClock.elapsedRealtime() -
+                    st.idleTimeoutMin * 60_000L
+            } else {
+                noteUserActivity()
+                maybeDeliverNightMemos()
+            }
+        }
+        val idle = !isCallActive &&
+            !_state.value.nightMemoRecording &&
+            SystemClock.elapsedRealtime() - lastActivityElapsedMs >=
+            _state.value.idleTimeoutMin * 60_000L
+        if (idle != _state.value.idlePowerSave) {
+            _state.update { it.copy(idlePowerSave = idle) }
+        }
+        if (!night) {
+            maybeDeliverNightMemos()
+        }
+    }
+
+    private fun ensurePresenceLoop() {
+        if (presenceLoopJob?.isActive == true) return
+        presenceLoopJob = scope.launch {
+            while (isActive) {
+                try {
+                    evaluatePresenceAndModes()
+                } catch (_: Exception) {
+                }
+                delay(5_000L)
+            }
+        }
+    }
+
+    // ---- Night memo ----
+
+    private fun nightMemoDir(): File? {
+        val ctx = appContext ?: return null
+        return File(ctx.filesDir, "night_memos").apply { mkdirs() }
+    }
+
+    private fun nightMemoFiles(): List<File> {
+        val dir = nightMemoDir() ?: return emptyList()
+        return dir.listFiles { f -> f.isFile && f.name.endsWith(".pcm") }
+            ?.sortedBy { it.name } ?: emptyList()
+    }
+
+    /** Starts local memo recording (night mode). No voice reply is played. */
+    fun startNightMemoRecording() {
+        if (_state.value.nightMemoRecording || isCallActive) return
+        synchronized(memoLock) {
+            memoBuffer = ByteArrayOutputStream()
+            memoStartedElapsedMs = SystemClock.elapsedRealtime()
+            memoLastLoudElapsedMs = memoStartedElapsedMs
+            memoHeardSpeech = false
+        }
+        detectorResetRequested.set(true)
+        _state.update { it.copy(nightMemoRecording = true, nightMemoNotice = false) }
+        Log.i(TAG, "Night memo recording started")
+    }
+
+    private fun onMemoFrame(pcmBytes: ByteArray, rms: Int, nowElapsed: Long) {
+        var shouldFinish = false
+        synchronized(memoLock) {
+            val buffer = memoBuffer ?: return
+            buffer.write(pcmBytes)
+            if (rms >= 350) {
+                memoHeardSpeech = true
+                memoLastLoudElapsedMs = nowElapsed
+            }
+            val elapsed = nowElapsed - memoStartedElapsedMs
+            val silenceMs = nowElapsed - memoLastLoudElapsedMs
+            shouldFinish = elapsed >= 60_000L ||
+                (memoHeardSpeech && silenceMs >= 2_500L) ||
+                (!memoHeardSpeech && elapsed >= 10_000L)
+        }
+        if (shouldFinish) finishNightMemoRecording()
+    }
+
+    private fun finishNightMemoRecording() {
+        val bytes: ByteArray
+        val heard: Boolean
+        synchronized(memoLock) {
+            bytes = memoBuffer?.toByteArray() ?: ByteArray(0)
+            heard = memoHeardSpeech
+            memoBuffer = null
+        }
+        var saved = false
+        if (heard && bytes.isNotEmpty()) {
+            try {
+                val dir = nightMemoDir()
+                if (dir != null) {
+                    val name = "memo_" + System.currentTimeMillis() + ".pcm"
+                    File(dir, name).writeBytes(bytes)
+                    saved = true
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Night memo save failed: ${e.message}")
+            }
+        }
+        Log.i(TAG, "Night memo recording finished saved=$saved bytes=${bytes.size}")
+        _state.update {
+            it.copy(
+                nightMemoRecording = false,
+                nightMemoNotice = saved,
+                pendingNightMemoCount = nightMemoFiles().size,
+            )
+        }
+        if (saved) {
+            scope.launch {
+                delay(6_000L)
+                _state.update { it.copy(nightMemoNotice = false) }
+            }
+        }
+        noteUserActivity()
+    }
+
+    /**
+     * Delivers saved night memos after night mode ends (default 07:00) by
+     * starting a voice call whose input is the recorded PCM instead of the
+     * microphone. Muse hears the memo as the user's utterance and replies
+     * aloud, which serves as the morning report. Files are deleted only
+     * after the memo audio has been fully sent in a connected call.
+     */
+    private fun maybeDeliverNightMemos() {
+        if (memoDeliveryInProgress || isCallActive) return
+        if (_state.value.nightModeActive) return
+        val files = nightMemoFiles()
+        if (files.isEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastMemoDeliveryAttemptElapsedMs < 10 * 60_000L) return
+        lastMemoDeliveryAttemptElapsedMs = now
+        val combined = ByteArrayOutputStream()
+        val silence = ByteArray(RealtimeVoiceCall.SAMPLE_RATE * 2) // 1 s
+        for ((index, file) in files.withIndex()) {
+            try {
+                if (index > 0) combined.write(silence)
+                combined.write(file.readBytes())
+            } catch (_: Exception) {
+            }
+        }
+        val pcm = combined.toByteArray()
+        if (pcm.isEmpty()) return
+        Log.i(TAG, "Delivering ${files.size} night memo(s), ${pcm.size} bytes")
+        memoDeliveryInProgress = true
+        startVoiceCallInternal(memoPcm = pcm, memoFiles = files)
+    }
+
+
     private val isCallActive: Boolean
         get() = activeCallGen != 0L
 
@@ -299,10 +698,15 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     PlaybackSpeed.value = savedSpeed
                 _state.update { it.copy(playbackSpeed = savedSpeed) }
                 store = GadgetStateStore(File(ctx.filesDir, "musegadget"))
+                loadBuild9Settings(ctx)
+                registerAclReceiver(ctx)
             }
         }
         refreshStateFromDisk()
         ensureBackgroundLoops()
+        ensurePresenceLoop()
+        refreshPhoneConnection()
+        evaluatePresenceAndModes()
     }
 
     fun refreshPermissions() {
@@ -323,7 +727,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     fun toggleVideoCallMode() {
+        if (_state.value.settingsLocked) return
         _state.update { it.copy(videoCallEnabled = !it.videoCallEnabled) }
+        noteUserActivity()
     }
 
     internal fun attachStoreForTest(testStore: GadgetStateStore?, initialState: EchoMuseUiState? = null) {
@@ -449,17 +855,21 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     }
 
     fun setWakeWordEnabled(enabled: Boolean) {
+        if (_state.value.settingsLocked) return
         _state.update { it.copy(wakeWordEnabled = enabled) }
         detectorResetRequested.set(true)
+        noteUserActivity()
     }
 
     fun setWakeSensitivity(next: WakeSensitivity) {
+        if (_state.value.settingsLocked) return
         if (_state.value.wakeSensitivity == next) return
         _state.update { it.copy(wakeSensitivity = next) }
         restartAudioLoop()
     }
 
     fun setPlaybackSpeed(next: Float) {
+        if (_state.value.settingsLocked) return
         PlaybackSpeed.value = next
         _state.update { it.copy(playbackSpeed = next) }
         appContext?.getSharedPreferences("echo_muse", Context.MODE_PRIVATE)
@@ -741,19 +1151,48 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
+    /**
+     * Entry point for "Hey Muse" and screen tap.
+     * Build #9 gates: while a registered phone is disconnected nothing
+     * starts; during scheduled night mode only local memo recording starts.
+     * A call already in progress is never interrupted by phone disconnection.
+     */
     fun startVoiceCall() {
-        if (_state.value.suspendedVmId != null) return
-        val nowElapsed = SystemClock.elapsedRealtime()
-        if (nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
+        refreshPhoneConnection()
+        val st = _state.value
+        if (st.phoneLockActive) {
+            Log.i(TAG, "Call start blocked: registered phone not connected")
             return
         }
-        val st = store ?: return
+        if (st.nightModeActive) {
+            startNightMemoRecording()
+            return
+        }
+        noteUserActivity()
+        startVoiceCallInternal(memoPcm = null, memoFiles = emptyList())
+    }
+
+    private fun startVoiceCallInternal(memoPcm: ByteArray?, memoFiles: List<File>) {
+        if (_state.value.suspendedVmId != null) {
+            if (memoPcm != null) memoDeliveryInProgress = false
+            return
+        }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (nowElapsed < _state.value.postHangupGuardUntilElapsedMs) {
+            if (memoPcm != null) memoDeliveryInProgress = false
+            return
+        }
+        val st = store ?: run {
+            if (memoPcm != null) memoDeliveryInProgress = false
+            return
+        }
         val pairing = st.loadPairing()
         if (pairing == null) {
+            if (memoPcm != null) memoDeliveryInProgress = false
             _state.update { it.copy(setupOverrideStep = if (it.hasSdkToken) 2 else 1) }
             return
         }
-        if (!_state.value.hasMicPermission) {
+        if (memoPcm == null && !_state.value.hasMicPermission) {
             _state.update {
                 it.copy(
                     errorSeverity = ErrorSeverity.NETWORK_WARNING,
@@ -766,9 +1205,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val callGen: Long
         synchronized(callLock) {
             if (activeCallGen != 0L) {
+                if (memoPcm != null) memoDeliveryInProgress = false
                 return
             }
             if (SystemClock.elapsedRealtime() < _state.value.postHangupGuardUntilElapsedMs) {
+                if (memoPcm != null) memoDeliveryInProgress = false
                 return
             }
             callGen = ++nextCallGen
@@ -784,7 +1225,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         )
         detectorResetRequested.set(true)
         wakeDisplayAndBringToFront()
-        EarconPlayer.playWakeChime()
+        if (memoPcm == null) EarconPlayer.playWakeChime()
 
         _state.update { s ->
             if (isCallGenActive(callGen)) {
@@ -972,8 +1413,36 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     activeCallTrack = createdTrack
                 }
 
+                var memoOffset = 0
+                var memoFullySent = false
+                var memoFilesDeleted = false
+                fun deleteDeliveredMemoFiles() {
+                    if (memoFilesDeleted || memoFiles.isEmpty()) return
+                    memoFilesDeleted = true
+                    for (file in memoFiles) {
+                        try { file.delete() } catch (_: Exception) { }
+                    }
+                    _state.update { it.copy(pendingNightMemoCount = nightMemoFiles().size) }
+                    Log.i(TAG, "Night memo files delivered and deleted")
+                }
                 val pcmSource = object : VoicePcmSource {
                     override suspend fun nextFrame(): ByteArray? {
+                        if (memoPcm != null) {
+                            // Replay the recorded memo at realtime pace, then
+                            // send silence so the server endpointing can finish.
+                            delay(RealtimeVoiceCall.FRAME_MS)
+                            if (!isCallGenActive(callGen)) return null
+                            if (memoOffset >= memoPcm.size) {
+                                memoFullySent = true
+                                return ByteArray(RealtimeVoiceCall.FRAME_BYTES)
+                            }
+                            val end = minOf(memoOffset + RealtimeVoiceCall.FRAME_BYTES, memoPcm.size)
+                            val frame = ByteArray(RealtimeVoiceCall.FRAME_BYTES)
+                            System.arraycopy(memoPcm, memoOffset, frame, 0, end - memoOffset)
+                            memoOffset = end
+                            if (memoOffset >= memoPcm.size) memoFullySent = true
+                            return frame
+                        }
                         while (isCallGenActive(callGen)) {
                             val frame = preRollBuffer.pollTriggeredFrame()
                             if (frame != null) return frame
@@ -983,6 +1452,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     }
 
                     override fun backlogBytes(): Int? {
+                        // Memo replay paces itself in nextFrame(); reporting a
+                        // backlog would make the input loop send at catch-up rate.
+                        if (memoPcm != null) return null
                         val b = preRollBuffer.backlogBytes()
                         return if (b > RealtimeVoiceCall.FRAME_BYTES) b else null
                     }
@@ -1003,7 +1475,8 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         session = session,
                         deviceId = pairing.nodeId,
                         screen = true,
-                        halfDuplex = true,
+                        // Memo replay must not be dropped by the half-duplex mic gate.
+                        halfDuplex = memoPcm == null,
                         silenceTimer = silenceTimer,
                         overallTimeoutSec = 300.0,
                         onRemoteCleanupFailed = { failedCallId, bodyBytes ->
@@ -1017,7 +1490,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                     val elapsed = SystemClock.elapsedRealtime() - callStartMs
                                     Log.i(TAG, "VoiceCall READY in ${elapsed}ms (prewarmed=$usedPrewarmed)")
                                     preRollBuffer.muteUntil(SystemClock.elapsedRealtime() + READY_CHIME_MUTE_MS)
-                                    EarconPlayer.playReadyChime()
+                                    if (memoPcm == null) EarconPlayer.playReadyChime()
                                     _state.update { s ->
                                         if (isCallGenActive(callGen) && s.callPhase != CallPhase.IDLE) {
                                             s.copy(callPhase = CallPhase.LISTENING)
@@ -1033,6 +1506,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                                     }
                                 }
                                 is VoiceCallEvent.TranscriptDelta -> {
+                                    if (memoPcm != null && memoFullySent) deleteDeliveredMemoFiles()
                                     val cleaned = sanitizeDisplayText(ev.text)
                                     if (ev.responseId != activeRespId) {
                                         activeRespId = ev.responseId
@@ -1086,7 +1560,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         },
                     )
 
-                val useVideoCall = _state.value.videoCallEnabled
+                val useVideoCall = memoPcm == null && _state.value.videoCallEnabled
                 h264Decoder.resetSession()
 
                 suspend fun runOnSession(session: LinkSession, usedPrewarmed: Boolean) {
@@ -1214,11 +1688,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     track?.release()
                 } catch (_: Exception) {
                 }
+                if (memoPcm != null) memoDeliveryInProgress = false
                 if (endedAsActiveCall) {
                     h264Decoder.resetSession()
                     preRollBuffer.reset()
                     detectorResetRequested.set(true)
-                    EarconPlayer.playEndChime()
+                    if (memoPcm == null) EarconPlayer.playEndChime()
+                    noteUserActivity()
                     _state.update {
                         it.copy(
                             callPhase = CallPhase.IDLE,
@@ -2215,7 +2691,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         val hwMuted = zeroFrames >= 15 // >= 0.6s pure zero samples from privacy FPGA gate
 
                         val callActive = isCallActive
-                        if (callActive) {
+                        if (_state.value.nightMemoRecording) {
+                            val pcmBytes = AndroidMic24kCapture.shortsToLittleEndianBytes(frameShorts, readTotal)
+                            var sumSq = 0.0
+                            for (i in 0 until readTotal) {
+                                val v = frameShorts[i].toDouble()
+                                sumSq += v * v
+                            }
+                            val rms = if (readTotal > 0) kotlin.math.sqrt(sumSq / readTotal).toInt() else 0
+                            onMemoFrame(pcmBytes, rms, nowElapsed)
+                        } else if (callActive && !memoDeliveryInProgress) {
                             val pcmBytes = AndroidMic24kCapture.shortsToLittleEndianBytes(frameShorts, readTotal)
                             preRollBuffer.pushFrame(pcmBytes, nowElapsed)
                         }
@@ -2227,6 +2712,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         val inCooldown = nowElapsed < _state.value.postHangupGuardUntilElapsedMs
                         val curState = _state.value
                         val shouldDetect = !callActive &&
+                            !curState.nightMemoRecording &&
                             !inCooldown &&
                             curState.wakeWordEnabled &&
                             curState.suspendedVmId == null &&
@@ -2356,6 +2842,11 @@ class AdminCommandReceiver : BroadcastReceiver() {
         const val ACTION_START_CALL = "jp.nuits.echomuse.ACTION_START_CALL"
         const val ACTION_HANGUP = "jp.nuits.echomuse.ACTION_HANGUP"
         const val ACTION_TOGGLE_WAKEWORD = "jp.nuits.echomuse.ACTION_TOGGLE_WAKEWORD"
+        // Build #9: clear the registered-phone lock (e.g. after changing phones).
+        // adb shell am broadcast -a jp.nuits.echomuse.ACTION_CLEAR_PHONE_REGISTRATION \
+        //   -n jp.nuits.echomuse/.service.AdminCommandReceiver
+        const val ACTION_CLEAR_PHONE_REGISTRATION =
+            "jp.nuits.echomuse.ACTION_CLEAR_PHONE_REGISTRATION"
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -2392,6 +2883,11 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 EchoMuseRuntime.hangupCall()
                 resultCode = 0
                 resultData = "OK: hangup"
+            }
+            ACTION_CLEAR_PHONE_REGISTRATION -> {
+                EchoMuseRuntime.clearPhoneRegistration()
+                resultCode = 0
+                resultData = "OK: phone registration cleared"
             }
             ACTION_TOGGLE_WAKEWORD -> {
                 val next = !EchoMuseRuntime.state.value.wakeWordEnabled

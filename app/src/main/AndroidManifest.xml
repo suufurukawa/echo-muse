@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Build #9: WSOLA lightening, registered-phone presence lock, power-save
+     screen, scheduled night mode with local memo recording. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
