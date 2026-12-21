@@ -6,9 +6,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.media.PlaybackParams
 import jp.nuits.echomuse.protocol.RealtimeVoiceCall
 import jp.nuits.echomuse.protocol.VoicePcmSink
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
@@ -18,6 +18,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 object PlaybackSpeed {
     @Volatile var value: Float = 1.0f
@@ -153,6 +154,162 @@ object EarconPlayer {
     }
 }
 
+private class WsolaTimeStretch {
+    companion object {
+        private const val WINDOW = 480
+        private const val SYNTH_HOP = 240
+        private const val OVERLAP = WINDOW - SYNTH_HOP
+        private const val TOLERANCE = 120
+    }
+    private val window = FloatArray(WINDOW) { i ->
+        (0.5 - 0.5 * cos(2.0 * PI * i / WINDOW)).toFloat()
+    }
+    private var inBuf = FloatArray(16384)
+    private var inSize = 0
+    private var analysisPos = 0.0
+    private var prevStart = 0
+    private var started = false
+    private val prevSegment = FloatArray(WINDOW)
+    private val overlap = FloatArray(OVERLAP)
+    private val overlapWeight = FloatArray(OVERLAP)
+    private var pendingByte = -1
+    fun reset() {
+        inSize = 0
+        analysisPos = 0.0
+        prevStart = 0
+        started = false
+        pendingByte = -1
+        prevSegment.fill(0f)
+        overlap.fill(0f)
+        overlapWeight.fill(0f)
+    }
+    fun process(pcm: ByteArray, speed: Float): ByteArray {
+        append(pcm)
+        val out = ByteArrayOutputStream()
+        val analysisHop = SYNTH_HOP * speed.toDouble()
+        while (true) {
+            if (!started) {
+                if (inSize < WINDOW) break
+                emitSegment(out, 0, first = true)
+                analysisPos = analysisHop
+                started = true
+            } else {
+                val nominal = analysisPos
+                if (nominal + TOLERANCE + WINDOW > inSize) break
+                emitSegment(out, findBestStart(nominal), first = false)
+                analysisPos = nominal + analysisHop
+            }
+            trimConsumed()
+        }
+        return out.toByteArray()
+    }
+    fun drain(): ByteArray {
+        if (inSize == 0 && !started) return ByteArray(0)
+        val out = ByteArrayOutputStream()
+        if (!started) {
+            for (i in 0 until inSize) writeSample(out, inBuf[i])
+        } else {
+            for (i in 0 until OVERLAP) {
+                val w = overlapWeight[i]
+                writeSample(out, if (w > 0.001f) overlap[i] / w else 0f)
+            }
+            val from = (prevStart + WINDOW).coerceIn(0, inSize)
+            for (i in from until inSize) writeSample(out, inBuf[i])
+        }
+        reset()
+        return out.toByteArray()
+    }
+    private fun emitSegment(out: ByteArrayOutputStream, start: Int, first: Boolean) {
+        for (i in 0 until SYNTH_HOP) {
+            val v = if (first) {
+                window[i] * inBuf[start + i]
+            } else {
+                val denom = overlapWeight[i] + window[i]
+                if (denom > 0.001f) {
+                    (overlap[i] + window[i] * inBuf[start + i]) / denom
+                } else {
+                    inBuf[start + i]
+                }
+            }
+            writeSample(out, v)
+        }
+        System.arraycopy(inBuf, start, prevSegment, 0, WINDOW)
+        for (i in 0 until OVERLAP) {
+            overlap[i] = window[SYNTH_HOP + i] * inBuf[start + SYNTH_HOP + i]
+            overlapWeight[i] = window[SYNTH_HOP + i]
+        }
+        prevStart = start
+    }
+    private fun findBestStart(nominal: Double): Int {
+        val center = nominal.roundToInt()
+        var refEnergy = 0.0
+        for (i in 0 until OVERLAP) {
+            val ref = prevSegment[SYNTH_HOP + i].toDouble()
+            refEnergy += ref * ref
+        }
+        var best = center
+        var bestScore = Double.NEGATIVE_INFINITY
+        for (cand in center - TOLERANCE..center + TOLERANCE) {
+            if (cand < 0) continue
+            var dot = 0.0
+            var candEnergy = 0.0
+            for (i in 0 until OVERLAP) {
+                val v = inBuf[cand + i].toDouble()
+                dot += prevSegment[SYNTH_HOP + i].toDouble() * v
+                candEnergy += v * v
+            }
+            val denom = sqrt(candEnergy * refEnergy)
+            val corr = if (denom > 1.0) dot / denom else 0.0
+            val dist = if (cand > center) cand - center else center - cand
+            val score = corr - dist * 1e-6
+            if (score > bestScore) {
+                bestScore = score
+                best = cand
+            }
+        }
+        return best
+    }
+    private fun trimConsumed() {
+        val keepFrom = (analysisPos.roundToInt() - TOLERANCE).coerceAtLeast(0)
+        if (keepFrom >= 8192) {
+            val remaining = inSize - keepFrom
+            System.arraycopy(inBuf, keepFrom, inBuf, 0, remaining)
+            inSize = remaining
+            analysisPos -= keepFrom
+            prevStart -= keepFrom
+        }
+    }
+    private fun append(pcm: ByteArray) {
+        var offset = 0
+        if (pendingByte >= 0 && pcm.isNotEmpty()) {
+            appendSample(((pcm[0].toInt() shl 8) or pendingByte).toShort())
+            pendingByte = -1
+            offset = 1
+        }
+        while (offset + 1 < pcm.size) {
+            val lo = pcm[offset].toInt() and 0xFF
+            val hi = pcm[offset + 1].toInt() shl 8
+            appendSample((hi or lo).toShort())
+            offset += 2
+        }
+        if (offset < pcm.size) {
+            pendingByte = pcm[offset].toInt() and 0xFF
+        }
+    }
+    private fun appendSample(sample: Short) {
+        if (inSize >= inBuf.size) {
+            inBuf = inBuf.copyOf(inBuf.size * 2)
+        }
+        inBuf[inSize] = sample.toFloat()
+        inSize++
+    }
+    private fun writeSample(out: ByteArrayOutputStream, value: Float) {
+        val s = value.roundToInt().coerceIn(-32768, 32767)
+        out.write(s and 0xFF)
+        out.write((s shr 8) and 0xFF)
+    }
+}
+
 class AndroidPcm24kTrack : VoicePcmSink {
     private val headLock = Any()
     private val writeLock = Any()
@@ -183,17 +340,12 @@ class AndroidPcm24kTrack : VoicePcmSink {
         .setBufferSizeInBytes(queueCapacityBytes)
         .setTransferMode(AudioTrack.MODE_STREAM)
         .build()
-        .apply {
-            try {
-                playbackParams = PlaybackParams().setSpeed(PlaybackSpeed.value).setPitch(1.0f)
-            } catch (_: Exception) {
-            }
-            play()
-        }
+        .apply { play() }
 
     private val writtenSamples = AtomicLong(0L)
     private var lastHeadUnsigned = 0L
     private var headWrapOffset = 0L
+    private val wsola = WsolaTimeStretch()
 
     private fun playedSamplesLocked(): Long {
         if (released.get()) return writtenSamples.get()
@@ -221,10 +373,17 @@ class AndroidPcm24kTrack : VoicePcmSink {
         val genAtStart = flushGeneration.get()
         synchronized(writeLock) {
             if (released.get() || flushGeneration.get() != genAtStart) return queuedBytes
+            val speed = PlaybackSpeed.value.coerceIn(0.5f, 2.0f)
+            val outPcm = if (speed == 1.0f) {
+                val prefix = wsola.drain()
+                if (prefix.isEmpty()) pcm else prefix + pcm
+            } else {
+                wsola.process(pcm, speed)
+            }
             var offset = 0
-            while (offset < pcm.size && !released.get() && flushGeneration.get() == genAtStart) {
+            while (offset < outPcm.size && !released.get() && flushGeneration.get() == genAtStart) {
                 val written = try {
-                    track.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
+                    track.write(outPcm, offset, outPcm.size - offset, AudioTrack.WRITE_BLOCKING)
                 } catch (_: Exception) {
                     break
                 }
@@ -257,6 +416,7 @@ class AndroidPcm24kTrack : VoicePcmSink {
         } catch (_: Exception) {
         }
         synchronized(writeLock) {
+            wsola.reset()
             if (!released.get()) {
                 synchronized(headLock) {
                     try {
@@ -285,6 +445,7 @@ class AndroidPcm24kTrack : VoicePcmSink {
         } catch (_: Exception) {
         }
         synchronized(writeLock) {
+            wsola.reset()
             synchronized(headLock) {
                 writtenSamples.set(0L)
                 lastHeadUnsigned = 0L
