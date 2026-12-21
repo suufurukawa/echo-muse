@@ -193,6 +193,7 @@ class AndroidPcm24kTrack : VoicePcmSink {
 
     private val writtenSamples = AtomicLong(0L)
     private var lastHeadUnsigned = 0L
+    private var headWrapOffset = 0L
 
     private fun playedSamplesLocked(): Long {
         if (released.get()) return writtenSamples.get()
