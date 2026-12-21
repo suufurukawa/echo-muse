@@ -456,7 +456,6 @@ class AndroidPcm24kTrack : VoicePcmSink {
                     "DiagPlayback speed=$speed in=${pcm.size} out=${outPcm.size} " +
                         "written=$offset rms=$rms queued=$queuedBytes " +
                         "playState=${try { track.playState } catch (_: Exception) { -1 }} " +
-                        "volume=${try { track.volume } catch (_: Exception) { -1f }} " +
                         "flushes=$diagFlushCount",
                 )
             }
