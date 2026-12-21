@@ -709,12 +709,12 @@ class MainActivity : Activity() {
         isClickable = true
         powerSaveClock = label("", 120).apply {
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
-            setTextColor(0xB3FFFFFF)
+            setTextColor(0xB3FFFFFF.toInt())
         }
         place(powerSaveClock, 0, 120, 960, 150)
-        powerSaveDate = label("", 30).apply { setTextColor(0x99FFFFFF) }
+        powerSaveDate = label("", 30).apply { setTextColor(0x99FFFFFF.toInt()) }
         place(powerSaveDate, 0, 278, 960, 46)
-        powerSaveNote = label("", 26).apply { setTextColor(0xCCFFFFFF) }
+        powerSaveNote = label("", 26).apply { setTextColor(0xCCFFFFFF.toInt()) }
         place(powerSaveNote, 0, 340, 960, 44)
         setOnClickListener { onPowerSaveTap() }
         setOnLongClickListener {
