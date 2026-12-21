@@ -2223,7 +2223,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
                         var woke = false
                         if (shouldDetect) {
-                            woke = detector.feed24k(frameShorts, readTotal)
+                            val amplified = ShortArray(readTotal) { i ->
+                                (frameShorts[i].toInt() * 4).coerceIn(-32768, 32767).toShort()
+                            }
+                            woke = detector.feed24k(amplified, readTotal)
                         }
 
                         val cur = _state.value
