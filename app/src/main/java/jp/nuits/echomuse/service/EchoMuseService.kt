@@ -48,6 +48,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.audio.AndroidMic24kCapture
 import jp.nuits.echomuse.audio.AndroidPcm24kTrack
+import jp.nuits.echomuse.audio.PlaybackSpeed
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ble.AndroidBlePairingServer
 import jp.nuits.echomuse.protocol.AuthRejectionGate
@@ -122,6 +123,7 @@ data class EchoMuseUiState(
     val pairingStatusText: String = "",
     val wakeWordEnabled: Boolean = true,
     val wakeSensitivity: WakeSensitivity = WakeSensitivity.DEFAULT,
+    val playbackSpeed: Float = 1.0f,
     val wakeListeningActive: Boolean = false,
     val hardwareMicMuted: Boolean = false,
     val micRms: Int = 0,
@@ -292,6 +294,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         synchronized(this) {
             if (appContext == null) {
                 appContext = ctx
+                val savedSpeed = ctx.getSharedPreferences("echo_muse", Context.MODE_PRIVATE)
+                    .getFloat("playback_speed", 1.0f)
+                    PlaybackSpeed.value = savedSpeed
+                _state.update { it.copy(playbackSpeed = savedSpeed) }
                 store = GadgetStateStore(File(ctx.filesDir, "musegadget"))
             }
         }
@@ -451,6 +457,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         if (_state.value.wakeSensitivity == next) return
         _state.update { it.copy(wakeSensitivity = next) }
         restartAudioLoop()
+    }
+
+    fun setPlaybackSpeed(next: Float) {
+        PlaybackSpeed.value = next
+        _state.update { it.copy(playbackSpeed = next) }
+        appContext?.getSharedPreferences("echo_muse", Context.MODE_PRIVATE)
+            ?.edit()?.putFloat("playback_speed", next)?.apply()
     }
 
     fun toggleNightDim() {
