@@ -363,7 +363,7 @@ class AndroidPcm24kTrack : VoicePcmSink {
                 val routed = try {
                     track.routedDevice?.let { "${it.type}/${it.productName}" } ?: "null"
                 } catch (_: Exception) { "err" }
-                val gain = try { track.volume } catch (_: Exception) { -1f }
+                val gain = try { track.javaClass.getMethod("getVolume").invoke(track) } catch (_: Exception) { -1 }
                 Log.i(
                     "EchoMuse",
                     "DiagPlayback speed=$speed in=${pcm.size} inRms=$inRms out=${outPcm.size} " +

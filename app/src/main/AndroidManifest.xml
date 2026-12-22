@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Build #12 (versionCode 5 / versionName 0.5.0): playback diagnostics,
-     instant power-save clock moves, bundled avatar motion clips. -->
+     instant power-save clock moves, bundled avatar motion clips (fix). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
