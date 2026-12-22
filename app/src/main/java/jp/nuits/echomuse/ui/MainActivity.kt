@@ -298,6 +298,11 @@ class MainActivity : Activity() {
     private var clipTarget: TextureView? = null
     private var playingClip: File? = null
     private var playingAssets: AvatarAssets? = null
+    // Build #12: bundled avatar motion clips (decoded from assets).
+    private var bundledClips: Map<String, File> = emptyMap()
+    private var wasPowerSaveShown = false
+    private var stretchUntilMs = 0L
+    private var lastStandbyClipName: String? = null
     private var resumed = false
     private var callLiveSurface: Surface? = null
     private var lastLiveVideoW: Int = 0
@@ -345,6 +350,7 @@ class MainActivity : Activity() {
         EchoMuseService.start(this)
 
         buildLayout()
+        loadBundledAvatarClips()
         applyImmersiveFullscreen()
         window.decorView.post { applyImmersiveFullscreen() }
         requestRuntimePermissionsIfNeeded()
@@ -357,6 +363,11 @@ class MainActivity : Activity() {
         clockJob = uiScope.launch {
             while (isActive) {
                 updateClockText()
+                if (standbyContainer.isShown && powerSaveOverlay.visibility != View.VISIBLE &&
+                    settingsOverlay.visibility != View.VISIBLE &&
+                    standbyClipName(EchoMuseRuntime.state.value) != lastStandbyClipName) {
+                    renderState(EchoMuseRuntime.state.value)
+                }
                 walk.tick(standbyContainer.isShown && hasWindowFocus() && settingsOverlay.visibility != View.VISIBLE &&
                     powerSaveOverlay.visibility != View.VISIBLE,
                     EchoMuseRuntime.state.value.nightDimEnabled)
@@ -372,11 +383,13 @@ class MainActivity : Activity() {
                         0f to 0f,      // center
                     )
                     val (ox, oy) = offsets[index]
+                    // Build #12: switch instantly, no gradual animation
+                    // (also applies when the power-save screen first shows).
+                    powerSaveContent.animate().cancel()
                     if (powerSaveContent.translationX != ox ||
                         powerSaveContent.translationY != oy) {
-                        powerSaveContent.animate()
-                            .translationX(ox).translationY(oy)
-                            .setDuration(2000).start()
+                        powerSaveContent.translationX = ox
+                        powerSaveContent.translationY = oy
                     }
                 }
                 delay(1000L)
@@ -1217,6 +1230,11 @@ class MainActivity : Activity() {
         val showSuspended = stage == ScreenStage.STANDBY && st.suspendedVmId != null
         suspendedPanel.visibility = if (showSuspended) View.VISIBLE else View.GONE
         powerSaveOverlay.visibility = if (showPowerSave && !showSuspended) View.VISIBLE else View.GONE
+        if (wasPowerSaveShown && !showPowerSave && stage == ScreenStage.STANDBY) {
+            // Returning from power-save/night screen: stretch and yawn.
+            stretchUntilMs = System.currentTimeMillis() + 6_000L
+        }
+        wasPowerSaveShown = showPowerSave && !showSuspended
         if (showPowerSave && !showSuspended) renderPowerSave(st)
         standbyContainer.visibility = if (stage == ScreenStage.STANDBY && !showSuspended) View.VISIBLE else View.GONE
         callContainer.visibility = if (stage == ScreenStage.CALL) View.VISIBLE else View.GONE
@@ -1268,7 +1286,10 @@ class MainActivity : Activity() {
             standbyNightBtn.contentDescription = if (st.nightDimEnabled) "通常の明るさ" else "夜間モード"
         }
         pinnedNoticeView.text = st.pinnedNotice.ifEmpty { if (!st.linkConnected) st.linkStatusText else "" }
-        val hasAvatar = st.errorSeverity == ErrorSeverity.NONE && st.avatarAssets.hasAnyMedia
+        val bundled = bundledClip(standbyClipName(st))
+        lastStandbyClipName = standbyClipName(st)
+        val hasAvatar = bundled != null ||
+            (st.errorSeverity == ErrorSeverity.NONE && st.avatarAssets.hasAnyMedia)
         standbyPrimaryTitle.visibility = if (hasAvatar) View.GONE else View.VISIBLE
         if (hasAvatar) {
             if (loadedStillBitmap != null) {
@@ -1277,9 +1298,13 @@ class MainActivity : Activity() {
             } else {
                 standbyAvatarImage.visibility = View.GONE
             }
-            showClip(standbyAvatarVideo, st.avatarAssets.idleClip, st.avatarAssets)
+            showClip(standbyAvatarVideo, bundled ?: st.avatarAssets.idleClip, st.avatarAssets)
             standbyPrimaryCard.setOnClickListener {
-                EchoMuseRuntime.startVoiceCall()
+                when (st.errorSeverity) {
+                    ErrorSeverity.AUTH_REQUIRED -> EchoMuseRuntime.openSetupStep(2)
+                    ErrorSeverity.NETWORK_WARNING -> EchoMuseRuntime.reconnectNow()
+                    else -> EchoMuseRuntime.startVoiceCall()
+                }
             }
             standbyPrimaryCard.setOnLongClickListener(null)
         } else {
@@ -1337,9 +1362,10 @@ class MainActivity : Activity() {
         }
         val assets = st.avatarAssets
         val clip = if (st.videoCallEnabled) null else when (st.callPhase) {
-            CallPhase.CONNECTING, CallPhase.WAKING_VM -> assets.wakingClip
-            CallPhase.THINKING -> assets.workingClip
-            else -> assets.idleClip
+            CallPhase.CONNECTING, CallPhase.WAKING_VM ->
+                bundledClip("wave") ?: assets.wakingClip
+            CallPhase.THINKING -> bundledClip("thinking") ?: assets.workingClip
+            else -> bundledClip("standby") ?: assets.idleClip
         }
         showClip(callAvatarVideo, clip, assets)
         val still = !live && loadedStillBitmap != null
@@ -1499,6 +1525,51 @@ class MainActivity : Activity() {
             }
         } else {
             null
+        }
+    }
+
+    // Build #12: bundled motion clips live in assets as base64 text
+    // (avatar_clips/*.mp4.b64) and are decoded once into filesDir.
+    private fun loadBundledAvatarClips() {
+        uiScope.launch {
+            val decoded = withContext(Dispatchers.IO) {
+                val names = listOf("standby", "wave", "thinking", "stretch", "happy", "sorry")
+                val dir = File(filesDir, "bundled_avatar").apply { mkdirs() }
+                val out = mutableMapOf<String, File>()
+                for (name in names) {
+                    try {
+                        val target = File(dir, "$name.mp4")
+                        val b64 = assets.open("avatar_clips/$name.mp4.b64")
+                            .bufferedReader().readText()
+                        val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                        if (!target.isFile || target.length() != bytes.size.toLong()) {
+                            target.writeBytes(bytes)
+                        }
+                        out[name] = target
+                    } catch (_: Exception) {
+                    }
+                }
+                out
+            }
+            bundledClips = decoded
+            if (resumed) renderState(EchoMuseRuntime.state.value)
+        }
+    }
+
+    private fun bundledClip(name: String): File? =
+        bundledClips[name]?.takeIf { it.isFile }
+
+    private fun standbyClipName(st: EchoMuseUiState): String {
+        if (st.errorSeverity != ErrorSeverity.NONE) return "sorry"
+        val now = System.currentTimeMillis()
+        if (now < stretchUntilMs) return "stretch"
+        // Occasional interludes: stretch/yawn for 6s every 5 minutes,
+        // happy jump for 5s offset by half a cycle; otherwise standby sway.
+        val cycle = now % 300_000L
+        return when {
+            cycle < 6_000L -> "stretch"
+            cycle in 150_000L until 155_000L -> "happy"
+            else -> "standby"
         }
     }
 

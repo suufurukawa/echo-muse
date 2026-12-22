@@ -345,20 +345,32 @@ class AndroidPcm24kTrack : VoicePcmSink {
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastDiagLogMs >= 1000L) {
                 lastDiagLogMs = nowMs
-                var sumSq = 0.0
-                var i = 0
-                while (i + 1 < outPcm.size) {
-                    val v = ((outPcm[i + 1].toInt() shl 8) or (outPcm[i].toInt() and 0xFF)).toShort().toDouble()
-                    sumSq += v * v
-                    i += 2
+                fun pcmRms(bytes: ByteArray): Int {
+                    var sumSq = 0.0
+                    var i = 0
+                    while (i + 1 < bytes.size) {
+                        val v = ((bytes[i + 1].toInt() shl 8) or (bytes[i].toInt() and 0xFF)).toShort().toDouble()
+                        sumSq += v * v
+                        i += 2
+                    }
+                    val samples = (bytes.size / 2).coerceAtLeast(1)
+                    return kotlin.math.sqrt(sumSq / samples).toInt()
                 }
-                val samples = (outPcm.size / 2).coerceAtLeast(1)
-                val rms = kotlin.math.sqrt(sumSq / samples).toInt()
+                val inRms = pcmRms(pcm)
+                val rms = pcmRms(outPcm)
+                val head = try { track.playbackHeadPosition } catch (_: Exception) { -1 }
+                val underruns = try { track.underrunCount } catch (_: Exception) { -1 }
+                val routed = try {
+                    track.routedDevice?.let { "${it.type}/${it.productName}" } ?: "null"
+                } catch (_: Exception) { "err" }
+                val gain = try { track.volume } catch (_: Exception) { -1f }
                 Log.i(
                     "EchoMuse",
-                    "DiagPlayback speed=$speed in=${pcm.size} out=${outPcm.size} " +
+                    "DiagPlayback speed=$speed in=${pcm.size} inRms=$inRms out=${outPcm.size} " +
                         "written=$offset rms=$rms queued=$queuedBytes " +
                         "playState=${try { track.playState } catch (_: Exception) { -1 }} " +
+                        "head=$head writtenSamples=${writtenSamples.get()} " +
+                        "routed=$routed underruns=$underruns gain=$gain " +
                         "flushes=$diagFlushCount",
                 )
             }
