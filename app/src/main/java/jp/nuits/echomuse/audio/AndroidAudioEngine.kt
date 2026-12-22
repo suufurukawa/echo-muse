@@ -9,6 +9,7 @@ import android.media.MediaRecorder
 import android.util.Log
 import jp.nuits.echomuse.protocol.RealtimeVoiceCall
 import jp.nuits.echomuse.protocol.VoicePcmSink
+import sonic.Sonic as SonicEngine
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -168,23 +169,23 @@ object EarconPlayer {
  * on the real device. 24 kHz mono PCM16, pitch preserved.
  */
 private class SonicTimeStretch {
-    private var sonic: sonic.Sonic? = null
+    private var engine: SonicEngine? = null
     private var currentSpeed: Float = 1.0f
     private var pendingByte: Int = -1
 
-    private fun ensure(speed: Float): sonic.Sonic {
-        val existing = sonic
+    private fun ensure(speed: Float): SonicEngine {
+        val existing = engine
         if (existing != null && speed == currentSpeed) return existing
-        val created = sonic.Sonic(RealtimeVoiceCall.SAMPLE_RATE, 1)
+        val created = SonicEngine(RealtimeVoiceCall.SAMPLE_RATE, 1)
         created.setSpeed(speed)
-        sonic = created
+        engine = created
         currentSpeed = speed
         pendingByte = -1
         return created
     }
 
     fun reset() {
-        sonic = null
+        engine = null
         currentSpeed = 1.0f
         pendingByte = -1
     }
@@ -200,9 +201,9 @@ private class SonicTimeStretch {
 
     /** Flushes any buffered tail (used when returning to 1.0x). */
     fun drain(): ByteArray {
-        val engine = sonic ?: return ByteArray(0)
-        engine.flushStream()
-        val out = readAvailable(engine)
+        val current = engine ?: return ByteArray(0)
+        current.flushStream()
+        val out = readAvailable(current)
         reset()
         return out
     }
@@ -228,7 +229,7 @@ private class SonicTimeStretch {
         return if (n == out.size) out else out.copyOf(n)
     }
 
-    private fun readAvailable(engine: sonic.Sonic): ByteArray {
+    private fun readAvailable(engine: SonicEngine): ByteArray {
         val available = engine.samplesAvailable()
         if (available <= 0) return ByteArray(0)
         val buf = ShortArray(available)
