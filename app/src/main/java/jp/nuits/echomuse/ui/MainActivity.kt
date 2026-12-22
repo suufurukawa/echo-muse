@@ -261,6 +261,7 @@ class MainActivity : Activity() {
     private lateinit var setupContainer: FrameLayout
     private lateinit var settingsOverlay: FrameLayout
     private lateinit var powerSaveOverlay: FrameLayout
+    private lateinit var powerSaveContent: FrameLayout
     private lateinit var powerSaveClock: TextView
     private lateinit var powerSaveDate: TextView
     private lateinit var powerSaveNote: TextView
@@ -359,6 +360,25 @@ class MainActivity : Activity() {
                 walk.tick(standbyContainer.isShown && hasWindowFocus() && settingsOverlay.visibility != View.VISIBLE &&
                     powerSaveOverlay.visibility != View.VISIBLE,
                     EchoMuseRuntime.state.value.nightDimEnabled)
+                if (::powerSaveContent.isInitialized &&
+                    powerSaveOverlay.visibility == View.VISIBLE) {
+                    // Build #11: 5-minute cycle through five positions.
+                    val index = ((System.currentTimeMillis() / 300_000L) % 5L).toInt()
+                    val offsets = arrayOf(
+                        -200f to -90f, // top-left
+                        200f to -90f,  // top-right
+                        200f to 90f,   // bottom-right
+                        -200f to 90f,  // bottom-left
+                        0f to 0f,      // center
+                    )
+                    val (ox, oy) = offsets[index]
+                    if (powerSaveContent.translationX != ox ||
+                        powerSaveContent.translationY != oy) {
+                        powerSaveContent.animate()
+                            .translationX(ox).translationY(oy)
+                            .setDuration(2000).start()
+                    }
+                }
                 delay(1000L)
             }
         }
@@ -707,15 +727,22 @@ class MainActivity : Activity() {
         visibility = View.GONE
         setBackgroundColor(Color.BLACK)
         isClickable = true
+        // Build #11: clock/date/note move together through five positions
+        // (top-left, top-right, bottom-right, bottom-left, center) every
+        // 5 minutes for burn-in protection. The container starts centered
+        // and is offset by translation; taps and long-presses still land
+        // on this overlay.
+        powerSaveContent = FrameLayout(context)
         powerSaveClock = label("", 120).apply {
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
             setTextColor(0xB3FFFFFF.toInt())
         }
-        place(powerSaveClock, 0, 120, 960, 150)
+        powerSaveContent.place(powerSaveClock, 0, 0, 560, 150)
         powerSaveDate = label("", 30).apply { setTextColor(0x99FFFFFF.toInt()) }
-        place(powerSaveDate, 0, 278, 960, 46)
+        powerSaveContent.place(powerSaveDate, 0, 158, 560, 46)
         powerSaveNote = label("", 26).apply { setTextColor(0xCCFFFFFF.toInt()) }
-        place(powerSaveNote, 0, 340, 960, 44)
+        powerSaveContent.place(powerSaveNote, 0, 210, 560, 44)
+        place(powerSaveContent, 200, 90, 560, 260)
         setOnClickListener { onPowerSaveTap() }
         setOnLongClickListener {
             // Long-press opens settings when changes are allowed.
@@ -1149,21 +1176,29 @@ class MainActivity : Activity() {
         // made it pitch black; use it only for the manual moon dim.
         dimScrimView.visibility =
             if (st.nightDimEnabled && !showPowerSave && stage != ScreenStage.CALL) View.VISIBLE else View.GONE
+        // Build #11: daytime power-save (idle / phone disconnected) is
+        // brighter than the night screen. Night brightness is unchanged.
+        val nightPowerSave = showPowerSave && st.nightModeActive
         val brightnessKey = when {
+            showPowerSave && stage != ScreenStage.CALL && !nightPowerSave -> 3
             showPowerSave && stage != ScreenStage.CALL -> 2
             applyLowBrightness -> 1
             else -> 0
         }
-        if (lastAppliedBrightnessKey != brightnessKey) {
-            lastAppliedBrightnessKey = brightnessKey
-            val lp = window.attributes
-            lp.screenBrightness = when (brightnessKey) {
-                2 -> 0.06f // power-save clock dimly visible, like moon dim
-                1 -> 0.02f
-                else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-            }
-            window.attributes = lp
+        // Build #11: apply on every render, not only on key change. On the
+        // real device the standby screen stayed dark after the power-save
+        // screen until the app was force-stopped; re-applying
+        // BRIGHTNESS_OVERRIDE_NONE whenever the overlay is hidden makes
+        // the return to normal brightness unconditional.
+        lastAppliedBrightnessKey = brightnessKey
+        val lp = window.attributes
+        lp.screenBrightness = when (brightnessKey) {
+            3 -> 0.15f // daytime power-save, brighter than night
+            2 -> 0.06f // night power-save clock dimly visible, like moon dim
+            1 -> 0.02f // manual moon dim
+            else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         }
+        window.attributes = lp
 
         // Perimeter frame signal
         val sig = when {
@@ -1400,6 +1435,17 @@ class MainActivity : Activity() {
             !st.nightMemoRecording && !st.nightMemoNotice
         powerSaveClock.visibility = if (blackNight) View.INVISIBLE else View.VISIBLE
         powerSaveDate.visibility = if (blackNight) View.INVISIBLE else View.VISIBLE
+        // Build #11: brighter text on the daytime power-save screen;
+        // night keeps the previous dim colors.
+        if (st.nightModeActive) {
+            powerSaveClock.setTextColor(0xB3FFFFFF.toInt())
+            powerSaveDate.setTextColor(0x99FFFFFF.toInt())
+            powerSaveNote.setTextColor(0xCCFFFFFF.toInt())
+        } else {
+            powerSaveClock.setTextColor(0xE6FFFFFF.toInt())
+            powerSaveDate.setTextColor(0xCCFFFFFF.toInt())
+            powerSaveNote.setTextColor(0xFFFFFFFF.toInt())
+        }
         powerSaveNote.text = when {
             st.nightMemoRecording -> "メモをどうぞ"
             st.nightMemoNotice -> "メモしました"

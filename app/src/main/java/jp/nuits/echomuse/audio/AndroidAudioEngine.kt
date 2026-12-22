@@ -161,184 +161,86 @@ object EarconPlayer {
     }
 }
 
-private class WsolaTimeStretch {
-    companion object {
-        private const val WINDOW = 480
-        private const val SYNTH_HOP = 240
-        private const val OVERLAP = WINDOW - SYNTH_HOP
-        private const val TOLERANCE = 120
-        private const val COARSE_STEP = 4
-        private const val CORR_LEN = 120
-        private const val CORR_STEP = 2
-    }
-    private val window = FloatArray(WINDOW) { i ->
-        (0.5 - 0.5 * cos(2.0 * PI * i / WINDOW)).toFloat()
-    }
-    private var inBuf = FloatArray(16384)
-    private var inSize = 0
-    private var analysisPos = 0.0
-    private var prevStart = 0
-    private var started = false
-    private val prevSegment = FloatArray(WINDOW)
-    private val overlap = FloatArray(OVERLAP)
-    private val overlapWeight = FloatArray(OVERLAP)
-    private var pendingByte = -1
-    fun reset() {
-        inSize = 0
-        analysisPos = 0.0
-        prevStart = 0
-        started = false
+/**
+ * Build #11: playback-speed conversion via the Sonic library
+ * (sonic/Sonic.java, Apache-2.0, by Bill Cox), replacing the home-grown
+ * WSOLA implementation that produced silence at every speed except 1.0x
+ * on the real device. 24 kHz mono PCM16, pitch preserved.
+ */
+private class SonicTimeStretch {
+    private var sonic: sonic.Sonic? = null
+    private var currentSpeed: Float = 1.0f
+    private var pendingByte: Int = -1
+
+    private fun ensure(speed: Float): sonic.Sonic {
+        val existing = sonic
+        if (existing != null && speed == currentSpeed) return existing
+        val created = sonic.Sonic(RealtimeVoiceCall.SAMPLE_RATE, 1)
+        created.setSpeed(speed)
+        sonic = created
+        currentSpeed = speed
         pendingByte = -1
-        prevSegment.fill(0f)
-        overlap.fill(0f)
-        overlapWeight.fill(0f)
+        return created
     }
+
+    fun reset() {
+        sonic = null
+        currentSpeed = 1.0f
+        pendingByte = -1
+    }
+
     fun process(pcm: ByteArray, speed: Float): ByteArray {
-        append(pcm)
-        val out = ByteArrayOutputStream(pcm.size + SYNTH_HOP * 2)
-        val analysisHop = SYNTH_HOP * speed.toDouble()
-        while (true) {
-            if (!started) {
-                if (inSize < WINDOW) break
-                emitSegment(out, 0, first = true)
-                analysisPos = analysisHop
-                started = true
-            } else {
-                val nominal = analysisPos
-                if (nominal + TOLERANCE + WINDOW > inSize) break
-                emitSegment(out, findBestStart(nominal), first = false)
-                analysisPos = nominal + analysisHop
-            }
-            trimConsumed()
+        val engine = ensure(speed)
+        val samples = decode(pcm)
+        if (samples.isNotEmpty()) {
+            engine.writeShortToStream(samples, samples.size)
         }
-        return out.toByteArray()
+        return readAvailable(engine)
     }
+
+    /** Flushes any buffered tail (used when returning to 1.0x). */
     fun drain(): ByteArray {
-        if (inSize == 0 && !started) return ByteArray(0)
-        val out = ByteArrayOutputStream()
-        if (!started) {
-            for (i in 0 until inSize) writeSample(out, inBuf[i])
-        } else {
-            for (i in 0 until OVERLAP) {
-                val w = overlapWeight[i]
-                writeSample(out, if (w > 0.001f) overlap[i] / w else 0f)
-            }
-            val from = (prevStart + WINDOW).coerceIn(0, inSize)
-            for (i in from until inSize) writeSample(out, inBuf[i])
-        }
+        val engine = sonic ?: return ByteArray(0)
+        engine.flushStream()
+        val out = readAvailable(engine)
         reset()
-        return out.toByteArray()
+        return out
     }
-    private fun emitSegment(out: ByteArrayOutputStream, start: Int, first: Boolean) {
-        for (i in 0 until SYNTH_HOP) {
-            val v = if (first) {
-                window[i] * inBuf[start + i]
-            } else {
-                val denom = overlapWeight[i] + window[i]
-                if (denom > 0.001f) {
-                    (overlap[i] + window[i] * inBuf[start + i]) / denom
-                } else {
-                    inBuf[start + i]
-                }
-            }
-            writeSample(out, v)
-        }
-        System.arraycopy(inBuf, start, prevSegment, 0, WINDOW)
-        for (i in 0 until OVERLAP) {
-            overlap[i] = window[SYNTH_HOP + i] * inBuf[start + SYNTH_HOP + i]
-            overlapWeight[i] = window[SYNTH_HOP + i]
-        }
-        prevStart = start
-    }
-    // Lightweight similarity search (build #9): the original full search
-    // (241 candidates x 240 samples in Double per 10 ms segment) was too heavy
-    // for the Echo Show 5 (1st gen) debug build and starved the AudioTrack
-    // (underrun -> silence at every speed except 1.0x). This version searches
-    // coarse-to-fine (every 4th candidate, then the +-3 neighbourhood) and
-    // correlates only 60 decimated points (120 samples, step 2) in Float:
-    // about 1/14 of the original arithmetic.
-    private fun findBestStart(nominal: Double): Int {
-        val center = nominal.roundToInt()
-        var refEnergy = 0f
-        var i = 0
-        while (i < CORR_LEN) {
-            val ref = prevSegment[SYNTH_HOP + i]
-            refEnergy += ref * ref
-            i += CORR_STEP
-        }
-        var best = center
-        var bestScore = Float.NEGATIVE_INFINITY
-        fun evaluate(cand: Int) {
-            if (cand < 0) return
-            var dot = 0f
-            var candEnergy = 0f
-            var j = 0
-            while (j < CORR_LEN) {
-                val v = inBuf[cand + j]
-                dot += prevSegment[SYNTH_HOP + j] * v
-                candEnergy += v * v
-                j += CORR_STEP
-            }
-            val denom = sqrt(candEnergy * refEnergy)
-            val corr = if (denom > 1f) dot / denom else 0f
-            val dist = if (cand > center) cand - center else center - cand
-            val score = corr - dist * 1e-6f
-            if (score > bestScore) {
-                bestScore = score
-                best = cand
-            }
-        }
-        var cand = center - TOLERANCE
-        while (cand <= center + TOLERANCE) {
-            evaluate(cand)
-            cand += COARSE_STEP
-        }
-        var fine = best - (COARSE_STEP - 1)
-        val fineEnd = best + (COARSE_STEP - 1)
-        while (fine <= fineEnd) {
-            evaluate(fine)
-            fine += 1
-        }
-        return best
-    }
-    private fun trimConsumed() {
-        val keepFrom = (analysisPos.roundToInt() - TOLERANCE).coerceAtLeast(0)
-        if (keepFrom >= 8192) {
-            val remaining = inSize - keepFrom
-            System.arraycopy(inBuf, keepFrom, inBuf, 0, remaining)
-            inSize = remaining
-            analysisPos -= keepFrom
-            prevStart -= keepFrom
-        }
-    }
-    private fun append(pcm: ByteArray) {
+
+    private fun decode(pcm: ByteArray): ShortArray {
         var offset = 0
+        val out = ShortArray((pcm.size + 1) / 2)
+        var n = 0
         if (pendingByte >= 0 && pcm.isNotEmpty()) {
-            appendSample(((pcm[0].toInt() shl 8) or pendingByte).toShort())
+            out[n++] = ((pcm[0].toInt() shl 8) or pendingByte).toShort()
             pendingByte = -1
             offset = 1
         }
         while (offset + 1 < pcm.size) {
             val lo = pcm[offset].toInt() and 0xFF
             val hi = pcm[offset + 1].toInt() shl 8
-            appendSample((hi or lo).toShort())
+            out[n++] = (hi or lo).toShort()
             offset += 2
         }
         if (offset < pcm.size) {
             pendingByte = pcm[offset].toInt() and 0xFF
         }
+        return if (n == out.size) out else out.copyOf(n)
     }
-    private fun appendSample(sample: Short) {
-        if (inSize >= inBuf.size) {
-            inBuf = inBuf.copyOf(inBuf.size * 2)
+
+    private fun readAvailable(engine: sonic.Sonic): ByteArray {
+        val available = engine.samplesAvailable()
+        if (available <= 0) return ByteArray(0)
+        val buf = ShortArray(available)
+        val read = engine.readShortFromStream(buf, available)
+        if (read <= 0) return ByteArray(0)
+        val out = ByteArray(read * 2)
+        for (i in 0 until read) {
+            val v = buf[i].toInt()
+            out[i * 2] = (v and 0xFF).toByte()
+            out[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
         }
-        inBuf[inSize] = sample.toFloat()
-        inSize++
-    }
-    private fun writeSample(out: ByteArrayOutputStream, value: Float) {
-        val s = value.roundToInt().coerceIn(-32768, 32767)
-        out.write(s and 0xFF)
-        out.write((s shr 8) and 0xFF)
+        return out
     }
 }
 
@@ -377,7 +279,7 @@ class AndroidPcm24kTrack : VoicePcmSink {
     private val writtenSamples = AtomicLong(0L)
     private var lastHeadUnsigned = 0L
     private var headWrapOffset = 0L
-    private val wsola = WsolaTimeStretch()
+    private val timeStretch = SonicTimeStretch()
 
     private fun playedSamplesLocked(): Long {
         if (released.get()) return writtenSamples.get()
@@ -411,10 +313,10 @@ class AndroidPcm24kTrack : VoicePcmSink {
             if (released.get() || flushGeneration.get() != genAtStart) return queuedBytes
             val speed = PlaybackSpeed.value.coerceIn(0.5f, 2.0f)
             val outPcm = if (speed == 1.0f) {
-                val prefix = wsola.drain()
+                val prefix = timeStretch.drain()
                 if (prefix.isEmpty()) pcm else prefix + pcm
             } else {
-                wsola.process(pcm, speed)
+                timeStretch.process(pcm, speed)
             }
             var offset = 0
             while (offset < outPcm.size && !released.get() && flushGeneration.get() == genAtStart) {
@@ -476,7 +378,7 @@ class AndroidPcm24kTrack : VoicePcmSink {
         } catch (_: Exception) {
         }
         synchronized(writeLock) {
-            wsola.reset()
+            timeStretch.reset()
             if (!released.get()) {
                 synchronized(headLock) {
                     try {
@@ -505,7 +407,7 @@ class AndroidPcm24kTrack : VoicePcmSink {
         } catch (_: Exception) {
         }
         synchronized(writeLock) {
-            wsola.reset()
+            timeStretch.reset()
             synchronized(headLock) {
                 writtenSamples.set(0L)
                 lastHeadUnsigned = 0L

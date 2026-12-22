@@ -320,6 +320,13 @@ object EchoMuseRuntime {
         }
     @Volatile
     private var phoneLockGraceUntilElapsedMs: Long = 0L
+
+    // Build #11: last ACL connect/disconnect event for the registered
+    // phone. getConnectedDevices() (including A2DP sink / AVRCP) did not
+    // report the phone on the real device, so once an ACL event has been
+    // seen it is authoritative and polling must not overwrite it.
+    @Volatile
+    private var aclPhoneConnected: Boolean? = null
     private var lastMemoDeliveryAttemptElapsedMs: Long = 0L
 
     // Night memo capture state (guarded by memoLock).
@@ -335,6 +342,9 @@ object EchoMuseRuntime {
      *  recording at night starts only from "Hey Muse". */
     fun wakeFromNightTap() {
         _state.update { it.copy(nightWakeOverride = true) }
+        // Build #11: after a night tap wake, normal conversation is allowed
+        // and the night volume mute is lifted until the override expires.
+        applyNightVolume(false)
         noteUserActivity()
     }
 
@@ -382,6 +392,7 @@ object EchoMuseRuntime {
     fun registerPhone(name: String, address: String) {
         if (_state.value.settingsLocked) return
         registeredPhoneAddress = address
+        aclPhoneConnected = null
         prefs()?.edit()
             ?.putString("registered_phone_address", address)
             ?.putString("registered_phone_name", name)
@@ -405,6 +416,7 @@ object EchoMuseRuntime {
      *  registered phone is connected) and from ADB via AdminCommandReceiver. */
     fun clearPhoneRegistration() {
         registeredPhoneAddress = ""
+        aclPhoneConnected = null
         prefs()?.edit()
             ?.remove("registered_phone_address")
             ?.remove("registered_phone_name")
@@ -455,10 +467,24 @@ object EchoMuseRuntime {
     private fun isRegisteredPhoneConnected(): Boolean {
         val address = registeredPhoneAddress
         if (address.isEmpty()) return false
+        // Build #11: an ACL event, once seen, decides. Polling below must
+        // not flip an ACL-confirmed connection back to disconnected.
+        aclPhoneConnected?.let { return it }
         val ctx = appContext ?: return false
         return try {
             val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
                 ?: return false
+            // BluetoothDevice.isConnected() is a hidden API; reflection is
+            // the initial-state check before any ACL event arrives.
+            val reflected = try {
+                @Suppress("MissingPermission")
+                val device = manager.adapter?.getRemoteDevice(address)
+                val method = device?.javaClass?.getMethod("isConnected")
+                method?.invoke(device) as? Boolean ?: false
+            } catch (_: Exception) {
+                false
+            }
+            if (reflected) return true
             val profiles = intArrayOf(
                 BluetoothProfile.A2DP,
                 BluetoothProfile.HEADSET,
@@ -503,10 +529,22 @@ object EchoMuseRuntime {
                 val device: BluetoothDevice? =
                     intent?.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                 if (device?.address != null && device.address == registeredPhoneAddress) {
-                    // Give the profile state a moment to settle, then re-check.
-                    scope.launch {
-                        delay(800L)
-                        refreshPhoneConnection()
+                    // Build #11: trust the ACL event itself. The profile
+                    // re-check used before never reported the phone as
+                    // connected on the real device.
+                    val connected =
+                        intent?.action == BluetoothDevice.ACTION_ACL_CONNECTED
+                    aclPhoneConnected = connected
+                    Log.i(TAG, "Registered phone ACL connected=$connected")
+                    if (_state.value.phoneConnected != connected) {
+                        _state.update { it.copy(phoneConnected = connected) }
+                    }
+                    if (connected) {
+                        phoneLockGraceUntilElapsedMs = 0L
+                        if (_state.value.phoneLockGraceActive) {
+                            _state.update { it.copy(phoneLockGraceActive = false) }
+                        }
+                        noteUserActivity()
                     }
                 }
             }
@@ -564,6 +602,8 @@ object EchoMuseRuntime {
                 SystemClock.elapsedRealtime() - lastActivityElapsedMs >= wakeMin * 60_000L
             ) {
                 _state.update { it.copy(nightWakeOverride = false) }
+                // Build #11: back to night mode (mute) after idle timeout.
+                if (_state.value.nightModeActive) applyNightVolume(true)
             }
         }
         val st = _state.value
@@ -571,7 +611,7 @@ object EchoMuseRuntime {
         if (night != st.nightModeActive) {
             Log.i(TAG, "Night mode active=$night")
             _state.update { it.copy(nightModeActive = night) }
-            applyNightVolume(night)
+            applyNightVolume(night && !_state.value.nightWakeOverride)
             if (night) {
                 // Entering night mode counts as inactivity for the power-save screen.
                 lastActivityElapsedMs = SystemClock.elapsedRealtime() -
@@ -1215,7 +1255,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             Log.i(TAG, "Call start blocked: registered phone not connected")
             return
         }
-        if (st.nightModeActive) {
+        if (st.nightModeActive && !st.nightWakeOverride) {
+            // Night memo recording starts only from "Hey Muse" on the night
+            // screen. After a tap wake (nightWakeOverride) a normal call
+            // starts instead (build #11).
             startNightMemoRecording()
             return
         }

@@ -41,14 +41,14 @@ internal class StandbyMotion(
         }
         if (held || animator.isStarted) return
         val now = SystemClock.uptimeMillis()
-        if (nextWalk == 0L) {
-            nextWalk = now + Random.nextLong(300_000, 600_001)
+        if (nextShift == 0L) {
             nextShift = now + 30_000
         }
-        if (now >= nextWalk) {
-            nextWalk = now + Random.nextLong(300_000, 600_001)
-            start(night)
-        } else if (now >= nextShift) {
+        // Build #11: the avatar stays on the right; the 5-10 minute
+        // left/right walk is removed. Only the small 30-second drift
+        // (burn-in protection) remains. Standby is shown for at most the
+        // idle timeout before the power-save screen takes over.
+        if (now >= nextShift) {
             val (x, y) = shifts[drift]
             drift = (drift + 1) % shifts.size
             panel.animate().translationX(x).translationY(y).setDuration(2000).start()
