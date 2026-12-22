@@ -2,7 +2,7 @@
 <!-- Build #11 (versionCode 4 / versionName 0.4.0): night tap-wake normal
      conversation, brightness restore, avatar fixed right, moving power-save
      clock, brighter daytime power-save, Sonic speed conversion, ACL phone
-     presence detection. -->
+     presence detection (rebuild). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
