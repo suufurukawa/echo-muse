@@ -1041,6 +1041,13 @@ class MainActivity : Activity() {
             .mapValues { (black, name) ->
                 nightScreen.option(name) { EchoMuseRuntime.setNightScreenBlack(black) }
             }
+        val wifi = row("Wi-Fi")
+        wifi.option("Wi-Fiを変更") {
+            try {
+                startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+            } catch (_: Exception) {
+            }
+        }
         val pairing = row("Bluetooth ペアリング")
         pairStatus = label("", 17).apply { setTextColor(0xFFB4C1DF.toInt()) }
         pairing.addView(pairStatus)
@@ -1292,13 +1299,16 @@ class MainActivity : Activity() {
             (st.errorSeverity == ErrorSeverity.NONE && st.avatarAssets.hasAnyMedia)
         standbyPrimaryTitle.visibility = if (hasAvatar) View.GONE else View.VISIBLE
         if (hasAvatar) {
-            if (loadedStillBitmap != null) {
+            // Build #13: hide the still image while a clip is shown so it
+            // cannot peek out from behind the video.
+            val clipFile = bundled ?: st.avatarAssets.idleClip
+            if (clipFile == null && loadedStillBitmap != null) {
                 standbyAvatarImage.setImageBitmap(loadedStillBitmap)
                 standbyAvatarImage.visibility = View.VISIBLE
             } else {
                 standbyAvatarImage.visibility = View.GONE
             }
-            showClip(standbyAvatarVideo, bundled ?: st.avatarAssets.idleClip, st.avatarAssets)
+            showClip(standbyAvatarVideo, clipFile, st.avatarAssets)
             standbyPrimaryCard.setOnClickListener {
                 when (st.errorSeverity) {
                     ErrorSeverity.AUTH_REQUIRED -> EchoMuseRuntime.openSetupStep(2)
@@ -1368,7 +1378,7 @@ class MainActivity : Activity() {
             else -> bundledClip("standby") ?: assets.idleClip
         }
         showClip(callAvatarVideo, clip, assets)
-        val still = !live && loadedStillBitmap != null
+        val still = !live && clip == null && loadedStillBitmap != null
         if (still) callAvatarImage.setImageBitmap(loadedStillBitmap)
         callAvatarImage.visibility = if (still) View.VISIBLE else View.GONE
         val visualize = !live && !still && clip == null
@@ -1513,18 +1523,26 @@ class MainActivity : Activity() {
     }
 
     private fun ensureStillBitmapLoaded(assets: AvatarAssets) {
-        val key = stillCacheKey(assets)
-        if (key == loadedStillKey) return
-        loadedStillKey = key
-        val path = assets.stillFile?.takeIf { it.isFile }?.absolutePath
-        loadedStillBitmap = if (path != null) {
-            try {
-                BitmapFactory.decodeFile(path)
-            } catch (_: Exception) {
+        // Build #13: prefer the bundled still (charcoal outfit) over the
+        // server-synced still so the outfit matches the bundled clips.
+        if (loadedStillKey == "bundled-still-13") return
+        loadedStillKey = "bundled-still-13"
+        loadedStillBitmap = try {
+            val b64 = getAssets().open("avatar_clips/still.png.b64")
+                .bufferedReader().readText()
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (_: Exception) {
+            val path = assets.stillFile?.takeIf { it.isFile }?.absolutePath
+            if (path != null) {
+                try {
+                    BitmapFactory.decodeFile(path)
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
                 null
             }
-        } else {
-            null
         }
     }
 
@@ -1542,7 +1560,10 @@ class MainActivity : Activity() {
                         val b64 = assets.open("avatar_clips/$name.mp4.b64")
                             .bufferedReader().readText()
                         val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                        if (!target.isFile || target.length() != bytes.size.toLong()) {
+                        // Build #13: overwrite when content differs, not
+                        // only when size differs, so replaced clips of the
+                        // same size are picked up after an update.
+                        if (!target.isFile || !target.readBytes().contentEquals(bytes)) {
                             target.writeBytes(bytes)
                         }
                         out[name] = target

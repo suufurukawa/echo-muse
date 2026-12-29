@@ -281,6 +281,10 @@ class AndroidPcm24kTrack : VoicePcmSink {
     private var lastHeadUnsigned = 0L
     private var headWrapOffset = 0L
     private val timeStretch = SonicTimeStretch()
+    // Build #13: frame speed-converted audio into 1920-byte writes
+    // (the write size observed at 1.0x) to test the hypothesis that
+    // irregular write sizes prevent playback from starting.
+    private var frameRemainder = ByteArray(0)
 
     private fun playedSamplesLocked(): Long {
         if (released.get()) return writtenSamples.get()
@@ -313,11 +317,20 @@ class AndroidPcm24kTrack : VoicePcmSink {
         synchronized(writeLock) {
             if (released.get() || flushGeneration.get() != genAtStart) return queuedBytes
             val speed = PlaybackSpeed.value.coerceIn(0.5f, 2.0f)
-            val outPcm = if (speed == 1.0f) {
+            val converted = if (speed == 1.0f) {
                 val prefix = timeStretch.drain()
                 if (prefix.isEmpty()) pcm else prefix + pcm
             } else {
                 timeStretch.process(pcm, speed)
+            }
+            val outPcm = if (speed == 1.0f) {
+                frameRemainder = ByteArray(0)
+                converted
+            } else {
+                val joined = frameRemainder + converted
+                val framedSize = joined.size / 1920 * 1920
+                frameRemainder = joined.copyOfRange(framedSize, joined.size)
+                joined.copyOf(framedSize)
             }
             var offset = 0
             while (offset < outPcm.size && !released.get() && flushGeneration.get() == genAtStart) {
@@ -392,6 +405,7 @@ class AndroidPcm24kTrack : VoicePcmSink {
         }
         synchronized(writeLock) {
             timeStretch.reset()
+            frameRemainder = ByteArray(0)
             if (!released.get()) {
                 synchronized(headLock) {
                     try {
@@ -421,6 +435,7 @@ class AndroidPcm24kTrack : VoicePcmSink {
         }
         synchronized(writeLock) {
             timeStretch.reset()
+            frameRemainder = ByteArray(0)
             synchronized(headLock) {
                 writtenSamples.set(0L)
                 lastHeadUnsigned = 0L
