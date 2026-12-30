@@ -12,8 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothSocket
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.pm.PackageManager
@@ -88,6 +87,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.LocalDateTime
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -338,21 +338,28 @@ object EchoMuseRuntime {
     @Volatile
     private var lastBtReconnectAttemptMs: Long = 0L
 
-    // Build #15: public-API phone link. Build #14 called the hidden
-    // BluetoothProfile.connect() via reflection; the device denied it
-    // (greylist-max-o, reflection, denied) so every reconnect failed.
-    // Instead hold a GATT connection over BR/EDR (connectGatt with
-    // TRANSPORT_BREDR, autoConnect) to the registered phone. That keeps
-    // the ACL up, fires ACTION_ACL_CONNECTED, and the system retries
-    // the connection when the phone comes back in range.
+    // Build #16: public-API phone link via RFCOMM.
+    // Build #14 called the hidden BluetoothProfile.connect() via
+    // reflection; the device denied it. Build #15 held a GATT link over
+    // BR/EDR; on the real device every attempt failed with status 133
+    // and the ACL still dropped seconds after connecting, so the GATT
+    // retries themselves may have been disturbing the link.
+    // Instead: no GATT at all. Open an RFCOMM socket (public API) to a
+    // service the phone offers and hold it open; a held socket keeps
+    // the ACL up. Candidates are tried in order and every step is
+    // logged, so if this still fails the next log shows exactly which
+    // services the phone offers (SDP UUIDs), the A2DP-sink/AVRCP
+    // profile states, and the ACL disconnect extras.
     @Volatile
-    private var phoneGatt: BluetoothGatt? = null
+    private var phoneSocket: BluetoothSocket? = null
     @Volatile
-    private var phoneGattAddress: String = ""
+    private var phoneSocketAddress: String = ""
     @Volatile
-    private var phoneGattConnected: Boolean = false
+    private var phoneSocketConnected: Boolean = false
     @Volatile
-    private var phoneGattCreatedMs: Long = 0L
+    private var phoneSocketAttempting: Boolean = false
+    @Volatile
+    private var phoneSdpRequestedMs: Long = 0L
     private var lastMemoDeliveryAttemptElapsedMs: Long = 0L
 
     // Night memo capture state (guarded by memoLock).
@@ -419,7 +426,7 @@ object EchoMuseRuntime {
         if (_state.value.settingsLocked) return
         registeredPhoneAddress = address
         aclPhoneConnected = null
-        if (phoneGattAddress != address) closePhoneGatt()
+        if (phoneSocketAddress != address) closePhoneSocket()
         prefs()?.edit()
             ?.putString("registered_phone_address", address)
             ?.putString("registered_phone_name", name)
@@ -444,7 +451,7 @@ object EchoMuseRuntime {
     fun clearPhoneRegistration() {
         registeredPhoneAddress = ""
         aclPhoneConnected = null
-        closePhoneGatt()
+        closePhoneSocket()
         prefs()?.edit()
             ?.remove("registered_phone_address")
             ?.remove("registered_phone_name")
@@ -497,9 +504,9 @@ object EchoMuseRuntime {
         if (address.isEmpty()) return false
         // Build #11: an ACL event, once seen, decides. Polling below must
         // not flip an ACL-confirmed connection back to disconnected.
-        // Build #15: a live GATT link to the phone means the ACL is up,
-        // even if an ACL broadcast was missed.
-        if (phoneGattConnected && phoneGattAddress == address) return true
+        // Build #16: a held RFCOMM socket to the phone means the ACL
+        // is up, even if an ACL broadcast was missed.
+        if (phoneSocketConnected && phoneSocketAddress == address) return true
         aclPhoneConnected?.let { return it }
         val ctx = appContext ?: return false
         return try {
@@ -548,6 +555,16 @@ object EchoMuseRuntime {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val device: BluetoothDevice? =
                     intent?.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                if (intent?.action == BluetoothDevice.ACTION_UUID &&
+                    device?.address == registeredPhoneAddress
+                ) {
+                    // Build #16 diagnostics: fresh SDP result.
+                    @Suppress("DEPRECATION")
+                    val uuids = intent.getParcelableArrayExtra(BluetoothDevice.EXTRA_UUID)
+                        ?.joinToString(",") { it.toString() }
+                    Log.i(TAG, "Registered phone SDP uuids=[$uuids]")
+                    return
+                }
                 if (device?.address != null && device.address == registeredPhoneAddress) {
                     // Build #11: trust the ACL event itself. The profile
                     // re-check used before never reported the phone as
@@ -555,7 +572,12 @@ object EchoMuseRuntime {
                     val connected =
                         intent?.action == BluetoothDevice.ACTION_ACL_CONNECTED
                     aclPhoneConnected = connected
-                    Log.i(TAG, "Registered phone ACL connected=$connected")
+                    // Build #16 diagnostics: dump every extra (a hidden
+                    // disconnect reason, if present, shows up here).
+                    val extras = intent?.extras?.keySet()?.joinToString(",") { key ->
+                        "$key=${intent.extras?.get(key)}"
+                    }
+                    Log.i(TAG, "Registered phone ACL connected=$connected extras=[$extras]")
                     if (_state.value.phoneConnected != connected) {
                         _state.update { it.copy(phoneConnected = connected) }
                     }
@@ -566,8 +588,8 @@ object EchoMuseRuntime {
                         }
                         noteUserActivity()
                     } else {
-                        // Build #15: try to bring the link back right away
-                        // instead of waiting for the next presence tick.
+                        // Try to bring the link back right away instead of
+                        // waiting for the next presence tick.
                         lastBtReconnectAttemptMs = 0L
                         maintainPhoneBluetooth()
                     }
@@ -578,6 +600,7 @@ object EchoMuseRuntime {
             val filter = IntentFilter().apply {
                 addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                 addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                addAction(BluetoothDevice.ACTION_UUID)
             }
             ctx.registerReceiver(receiver, filter)
             aclReceiver = receiver
@@ -614,11 +637,11 @@ object EchoMuseRuntime {
         }
     }
 
-    // Build #14/#15: keep A2DP-sink / AVRCP-controller profile proxies open
-    // and hold a public-API GATT link to the phone so the ACL stays up and
-    // reconnects by itself. Before this, the app only detected the phone;
-    // with no profile held open the phone dropped the connection again
-    // right after connecting.
+    // Build #14/#16: keep A2DP-sink / AVRCP-controller profile proxies
+    // open and hold a public-API RFCOMM socket to the phone so the ACL
+    // stays up and reconnects by itself. Before this, the app only
+    // detected the phone; with no profile held open the phone dropped
+    // the connection again right after connecting.
     private fun maintainPhoneBluetooth() {
         val address = registeredPhoneAddress
         if (address.isEmpty()) return
@@ -648,88 +671,145 @@ object EchoMuseRuntime {
             }
             @Suppress("MissingPermission")
             val device = adapter.getRemoteDevice(address)
-            // Build #15: (re)create the GATT link when missing or when the
-            // registered phone changed. autoConnect=true lets the system
-            // reconnect on its own when the phone is back in range.
-            // Recreate a GATT client that has been stuck disconnected for
-            // over 5 minutes (status 133 loops are a known Android quirk).
-            val gattStale = phoneGatt != null && !phoneGattConnected &&
-                SystemClock.elapsedRealtime() - phoneGattCreatedMs > 5 * 60_000L
-            if (phoneGatt == null || phoneGattAddress != address || gattStale) {
-                try { phoneGatt?.close() } catch (_: Exception) {}
-                phoneGatt = null
-                phoneGattConnected = false
-                phoneGattAddress = address
-                phoneGattCreatedMs = SystemClock.elapsedRealtime()
-                val callback = object : BluetoothGattCallback() {
-                    override fun onConnectionStateChange(
-                        gatt: BluetoothGatt,
-                        status: Int,
-                        newState: Int,
-                    ) {
-                        val connected = newState == BluetoothProfile.STATE_CONNECTED
-                        phoneGattConnected = connected
-                        Log.i(
-                            TAG,
-                            "Phone GATT state=$newState status=$status connected=$connected",
-                        )
-                        if (connected) {
-                            aclPhoneConnected = true
-                            if (!_state.value.phoneConnected) {
-                                _state.update { it.copy(phoneConnected = true) }
-                            }
-                            phoneLockGraceUntilElapsedMs = 0L
-                            if (_state.value.phoneLockGraceActive) {
-                                _state.update { it.copy(phoneLockGraceActive = false) }
-                            }
-                            noteUserActivity()
-                        }
-                        // A GATT drop alone does not clear the ACL state:
-                        // ACTION_ACL_DISCONNECTED remains authoritative.
-                    }
-                }
-                @Suppress("MissingPermission")
-                phoneGatt = device.connectGatt(
-                    ctx,
-                    true,
-                    callback,
-                    BluetoothDevice.TRANSPORT_BREDR,
-                )
-                Log.i(TAG, "Phone GATT connectGatt(BREDR, autoConnect) issued")
-            }
-            if (isRegisteredPhoneConnected()) return
+            if (phoneSocketConnected && phoneSocketAddress == address) return
+            if (phoneSocketAttempting) return
             val now = SystemClock.elapsedRealtime()
             if (now - lastBtReconnectAttemptMs < 30_000L) return
             lastBtReconnectAttemptMs = now
-            // Public APIs only: createBond() if the bond was lost, and
-            // BluetoothGatt.connect() to retry the link immediately.
+            // Diagnostics (build #16): bond state, device type, cached
+            // SDP UUIDs, and profile connection states. These decide
+            // which RFCOMM service can hold the link.
+            try {
+                @Suppress("MissingPermission")
+                val uuids = device.uuids?.joinToString(",") { it.uuid.toString() }
+                @Suppress("MissingPermission")
+                Log.i(
+                    TAG,
+                    "Phone BT diag bond=${device.bondState} type=${device.type} " +
+                        "uuids=[$uuids]",
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Phone BT diag failed: ${e.message}")
+            }
+            synchronized(btProfileProxies) {
+                for ((profile, proxy) in btProfileProxies) {
+                    try {
+                        @Suppress("MissingPermission")
+                        Log.i(
+                            TAG,
+                            "Phone BT profile $profile state=" +
+                                "${proxy.getConnectionState(device)} connected=" +
+                                "${proxy.connectedDevices.map { it.address }}",
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Phone BT profile $profile diag failed: ${e.message}")
+                    }
+                }
+            }
+            // Refresh the SDP cache at most every 10 minutes; the result
+            // arrives as ACTION_UUID and is logged by the ACL receiver
+            // path below via a one-shot receiver.
+            if (now - phoneSdpRequestedMs > 10 * 60_000L) {
+                phoneSdpRequestedMs = now
+                try {
+                    @Suppress("MissingPermission")
+                    val ok = device.fetchUuidsWithSdp()
+                    Log.i(TAG, "Phone fetchUuidsWithSdp: $ok")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Phone fetchUuidsWithSdp failed: ${e.message}")
+                }
+            }
             try {
                 @Suppress("MissingPermission")
                 if (device.bondState != BluetoothDevice.BOND_BONDED) {
                     @Suppress("MissingPermission")
                     val ok = device.createBond()
                     Log.i(TAG, "Phone createBond attempt: $ok")
+                    return
                 }
             } catch (_: Exception) {
             }
-            try {
-                @Suppress("MissingPermission")
-                val ok = phoneGatt?.connect() ?: false
-                Log.i(TAG, "Phone GATT reconnect attempt: $ok")
-            } catch (_: Exception) {
-            }
+            phoneSocketAttempting = true
+            Thread({
+                try {
+                    connectPhoneSocket(device, address)
+                } finally {
+                    phoneSocketAttempting = false
+                }
+            }, "echo-muse-phone-bt").apply { isDaemon = true }.start()
         } catch (_: Exception) {
         }
     }
 
-    /** Build #15: drop the GATT link when the registration is cleared. */
-    private fun closePhoneGatt() {
-        try { phoneGatt?.disconnect() } catch (_: Exception) {}
-        try { phoneGatt?.close() } catch (_: Exception) {}
-        phoneGatt = null
-        phoneGattAddress = ""
-        phoneGattConnected = false
-        phoneGattCreatedMs = 0L
+    /** Build #16: try RFCOMM services in order until one connects, then
+     *  hold the socket open. Runs on a background thread (connect blocks). */
+    private fun connectPhoneSocket(device: BluetoothDevice, address: String) {
+        // SPP first (harmless if present), then OBEX Object Push, then
+        // Hands-Free Audio Gateway. PBAP is deliberately excluded: it
+        // can prompt the phone for contact access.
+        val candidates = listOf(
+            "SPP" to UUID.fromString("00001101-0000-1000-8000-00805f9b34fb"),
+            "OPP" to UUID.fromString("00001105-0000-1000-8000-00805f9b34fb"),
+            "HFP-AG" to UUID.fromString("0000111f-0000-1000-8000-00805f9b34fb"),
+        )
+        for ((name, uuid) in candidates) {
+            if (registeredPhoneAddress != address) return
+            var socket: BluetoothSocket? = null
+            try {
+                @Suppress("MissingPermission")
+                socket = device.createRfcommSocketToServiceRecord(uuid)
+                Log.i(TAG, "Phone RFCOMM $name connecting")
+                @Suppress("MissingPermission")
+                socket.connect()
+                phoneSocket = socket
+                phoneSocketAddress = address
+                phoneSocketConnected = true
+                aclPhoneConnected = true
+                Log.i(TAG, "Phone RFCOMM $name connected; holding socket")
+                if (!_state.value.phoneConnected) {
+                    _state.update { it.copy(phoneConnected = true) }
+                }
+                phoneLockGraceUntilElapsedMs = 0L
+                if (_state.value.phoneLockGraceActive) {
+                    _state.update { it.copy(phoneLockGraceActive = false) }
+                }
+                noteUserActivity()
+                // Hold: block reading until the phone closes the socket.
+                try {
+                    val input = socket.inputStream
+                    val buffer = ByteArray(256)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        Log.i(TAG, "Phone RFCOMM $name read $read bytes")
+                    }
+                    Log.i(TAG, "Phone RFCOMM $name closed by phone")
+                } catch (e: Exception) {
+                    Log.i(TAG, "Phone RFCOMM $name read ended: ${e.message}")
+                }
+                return
+            } catch (e: Exception) {
+                Log.i(TAG, "Phone RFCOMM $name failed: ${e.message}")
+                try { socket?.close() } catch (_: Exception) {}
+            } finally {
+                if (phoneSocket === socket) {
+                    phoneSocket = null
+                    phoneSocketConnected = false
+                    try { socket?.close() } catch (_: Exception) {}
+                    // Link lost: retry soon instead of waiting 30 s.
+                    lastBtReconnectAttemptMs = 0L
+                }
+            }
+        }
+        Log.i(TAG, "Phone RFCOMM: no candidate service connected")
+    }
+
+    /** Build #16: drop the RFCOMM socket when registration is cleared. */
+    private fun closePhoneSocket() {
+        try { phoneSocket?.close() } catch (_: Exception) {}
+        phoneSocket = null
+        phoneSocketAddress = ""
+        phoneSocketConnected = false
     }
 
     private fun evaluatePresenceAndModes() {
