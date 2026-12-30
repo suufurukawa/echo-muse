@@ -609,6 +609,11 @@ class LinkSession(
 
     internal val sessionSeq: Long = nextSessionSeq.incrementAndGet()
     private val sendMutex = Mutex()
+    // Build #15 (SDK v0.2.0 stabilization): device commands are handled
+    // one at a time, in arrival order, instead of in parallel. Parallel
+    // invokes could interleave state changes (chat switch, volume,
+    // brightness) and reply out of order.
+    private val invokeMutex = Mutex()
     private val wsEvents = Channel<Any>(capacity = 256)
     private var ws: WebSocket? = null
     private lateinit var transport: NoiseTransport
@@ -958,7 +963,9 @@ class LinkSession(
                     nested?.optJSONObject("params") ?: nested?.optJSONObject("arguments") ?: JSONObject()
                 }
                 scope.launch {
-                    handleInvoke(invokeId, cmdName, cmdArgs)
+                    invokeMutex.withLock {
+                        handleInvoke(invokeId, cmdName, cmdArgs)
+                    }
                 }
             }
         }

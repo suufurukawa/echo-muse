@@ -778,7 +778,7 @@ class MainActivity : Activity() {
         powerSaveContent.place(powerSaveDate, 0, 158, 560, 46)
         powerSaveNote = label("", 26).apply { setTextColor(0xCCFFFFFF.toInt()) }
         powerSaveContent.place(powerSaveNote, 0, 210, 560, 44)
-        // Build #14: CME Nikkei futures + USD/JPY also on power-save screen.
+        // Build #14/#15: Nikkei after-hours DEX + USD/JPY also on power-save screen.
         powerSaveMarketView = label("", 24).apply { setTextColor(0xB3FFFFFF.toInt()) }
         powerSaveContent.place(powerSaveMarketView, 0, 258, 560, 36)
         place(powerSaveContent, 200, 80, 560, 300)
@@ -1190,7 +1190,7 @@ class MainActivity : Activity() {
                     info = info.copy(weatherLine = "天気を取得できません")
                 }
                 if (info.marketLine.isEmpty()) {
-                    info = info.copy(marketLine = "CME日経 --　ドル円 --")
+                    info = info.copy(marketLine = "日経時間外 --　ドル円 --")
                 }
                 standbyInfo = info
                 renderStandbyInfo()

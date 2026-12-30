@@ -14,8 +14,9 @@ import kotlin.math.roundToInt
 // Build #14: standby info fetched directly by the device (zero Muse tokens).
 // Weather: Open-Meteo (CC BY 4.0, credit shown on screen).
 // News: Yahoo! News topics RSS (personal use on this home device only).
-// Market: Yahoo Finance chart endpoint (unofficial; if it stops, the
-// display simply shows the last value with its time, then "--").
+// Market: Nikkei after-hours DEX (Hyperliquid xyz:JP225, public API,
+// no login) plus USD/JPY from the Yahoo Finance chart endpoint
+// (unofficial; if either stops, the display keeps the last value).
 
 data class StandbyInfo(
     val weatherLine: String = "",
@@ -36,6 +37,27 @@ object StandbyInfoFetcher {
         conn.connectTimeout = 8000
         conn.readTimeout = 8000
         conn.setRequestProperty("User-Agent", UA)
+        if (conn.responseCode != 200) {
+            conn.disconnect()
+            null
+        } else {
+            val text = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
+            conn.disconnect()
+            text
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun postJson(url: String, json: String): String? = try {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("User-Agent", UA)
+        conn.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
         if (conn.responseCode != 200) {
             conn.disconnect()
             null
@@ -149,28 +171,64 @@ object StandbyInfoFetcher {
         return sign + "%,.${digits}f".format(change)
     }
 
+    // Build #15: Nikkei after-hours DEX price from Hyperliquid
+    // (trade.xyz market xyz:JP225). Returns price to fetch-time-sec.
+    private fun fetchDex(): Pair<Double, Long>? {
+        val body = postJson(
+            "https://api.hyperliquid.xyz/info",
+            "{\"type\":\"allMids\",\"dex\":\"xyz\"}",
+        ) ?: return null
+        return try {
+            val price = JSONObject(body).optString("xyz:JP225", "").toDoubleOrNull()
+                ?: return null
+            price to (System.currentTimeMillis() / 1000L)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // Previous Nikkei 225 close (the change baseline sekai-kabuka uses).
+    private fun fetchNikkeiPrevClose(): Double? {
+        val body = get("https://query1.finance.yahoo.com/v8/finance/chart/%5EN225?interval=5m&range=1d")
+            ?: return null
+        return try {
+            val meta = JSONObject(body).getJSONObject("chart").getJSONArray("result")
+                .getJSONObject(0).getJSONObject("meta")
+            meta.optDouble("previousClose", Double.NaN).takeIf { !it.isNaN() && it > 0 }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     // Returns (line, subLine) or null when both quotes fail.
+    // Display form (build #15): 日経時間外 60,800 (+105)　ドル円 156.20(+0.10)
     fun fetchMarket(): Pair<String, String>? {
-        val nkd = fetchQuote("NKD%3DF") // CME Nikkei 225 futures (USD), ~10 min delay
+        val dex = fetchDex()
+        val prevClose = if (dex != null) fetchNikkeiPrevClose() else null
         val usdjpy = fetchQuote("JPY%3DX")
-        if (nkd == null && usdjpy == null) return null
+        if (dex == null && usdjpy == null) return null
         val parts = mutableListOf<String>()
-        if (nkd != null) {
-            parts.add("CME日経 %,.0f(%s)".format(nkd.price, fmtChange(nkd.change, 0)))
+        if (dex != null) {
+            val change = prevClose?.let { dex.first - it }
+            if (change != null) {
+                parts.add("日経時間外 %,.0f (%s)".format(dex.first, fmtChange(change, 0)))
+            } else {
+                parts.add("日経時間外 %,.0f".format(dex.first))
+            }
         } else {
-            parts.add("CME日経 --")
+            parts.add("日経時間外 --")
         }
         if (usdjpy != null) {
             parts.add("ドル円 %,.2f(%s)".format(usdjpy.price, fmtChange(usdjpy.change, 2)))
         } else {
             parts.add("ドル円 --")
         }
-        val timeSec = maxOf(nkd?.timeSec ?: 0L, usdjpy?.timeSec ?: 0L)
+        val timeSec = maxOf(dex?.second ?: 0L, usdjpy?.timeSec ?: 0L)
         val timeText = if (timeSec > 0) {
             HM.format(LocalDateTime.ofInstant(Instant.ofEpochSecond(timeSec), JST))
         } else {
             "--"
         }
-        return parts.joinToString("　") to "価格時刻 $timeText（先物約10分遅延）"
+        return parts.joinToString("　") to "価格時刻 $timeText（DEX）"
     }
 }
