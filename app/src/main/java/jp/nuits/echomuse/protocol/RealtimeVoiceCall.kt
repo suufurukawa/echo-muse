@@ -244,6 +244,8 @@ internal class RealtimeVoiceCall(
     private val overallTimeoutSec: Double = 300.0,
     private val onRemoteCleanupFailed: ((callId: String, bodyBytes: ByteArray) -> Unit)? = null,
     private val onEvent: (VoiceCallEvent) -> Unit = {},
+    // Build #14: side-chat destination. Null means the main chat.
+    private val threadId: String? = null,
 ) {
     companion object {
         const val SAMPLE_RATE = 24000
@@ -416,6 +418,7 @@ internal class RealtimeVoiceCall(
             .put("proactive_greeting_enabled", false)
             .apply {
                 if (!screen) put("screen", false)
+                if (!threadId.isNullOrEmpty()) put("thread_id", threadId)
             }
         admissionSent = true
         sendEvent(startRecord)
@@ -509,6 +512,12 @@ internal class RealtimeVoiceCall(
                 }
                 val sid = event.optString("session_id", "").trim()
                 if (sid.isEmpty()) throw IOException("Missing voice session_id")
+                // Build #14: never talk into a different chat than selected.
+                if (!threadId.isNullOrEmpty() &&
+                    event.optString("thread_id", "") != threadId
+                ) {
+                    throw IOException("Voice session thread mismatch")
+                }
                 ready.complete(Unit)
                 onEvent(VoiceCallEvent.Ready)
             }
@@ -859,6 +868,9 @@ internal class RealtimeVoiceCall(
                         .put("call_id", callId)
                         .put("call_started_at", ISO_MS_FMT.format(startedAt))
                         .put("call_ended_at", ISO_MS_FMT.format(endedAt))
+                        .apply {
+                            if (!threadId.isNullOrEmpty()) put("thread_id", threadId)
+                        }
                         .toString()
                         .toByteArray(Charsets.UTF_8)
                     try {

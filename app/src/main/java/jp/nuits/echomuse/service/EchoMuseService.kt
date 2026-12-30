@@ -327,6 +327,14 @@ object EchoMuseRuntime {
     // seen it is authoritative and polling must not overwrite it.
     @Volatile
     private var aclPhoneConnected: Boolean? = null
+
+    // Build #14: side-chat destinations + Bluetooth profile proxies.
+    @Volatile
+    private var activeCallChatName: String = ChatTargets.MAIN
+    private val btProfileProxies = mutableMapOf<Int, BluetoothProfile>()
+    private var btProxyRequested = false
+    @Volatile
+    private var lastBtReconnectAttemptMs: Long = 0L
     private var lastMemoDeliveryAttemptElapsedMs: Long = 0L
 
     // Night memo capture state (guarded by memoLock).
@@ -589,7 +597,59 @@ object EchoMuseRuntime {
         }
     }
 
+    // Build #14: keep A2DP-sink / AVRCP-controller profile proxies open and
+    // ask the phone to reconnect when the ACL drops. Before this, the app
+    // only detected the phone; with no profile held open the phone dropped
+    // the connection again right after connecting.
+    private fun maintainPhoneBluetooth() {
+        val address = registeredPhoneAddress
+        if (address.isEmpty()) return
+        val ctx = appContext ?: return
+        try {
+            val manager = ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+                ?: return
+            val adapter = manager.adapter ?: return
+            if (!adapter.isEnabled) return
+            if (!btProxyRequested) {
+                btProxyRequested = true
+                for (profile in intArrayOf(11, 12)) { // A2DP_SINK, AVRCP_CONTROLLER
+                    try {
+                        adapter.getProfileProxy(ctx, object : BluetoothProfile.ServiceListener {
+                            override fun onServiceConnected(p: Int, proxy: BluetoothProfile) {
+                                synchronized(btProfileProxies) { btProfileProxies[p] = proxy }
+                                Log.i(TAG, "Bluetooth profile proxy connected: $p")
+                            }
+                            override fun onServiceDisconnected(p: Int) {
+                                synchronized(btProfileProxies) { btProfileProxies.remove(p) }
+                                btProxyRequested = false
+                            }
+                        }, profile)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            if (isRegisteredPhoneConnected()) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastBtReconnectAttemptMs < 30_000L) return
+            lastBtReconnectAttemptMs = now
+            @Suppress("MissingPermission")
+            val device = adapter.getRemoteDevice(address)
+            val proxies = synchronized(btProfileProxies) { btProfileProxies.values.toList() }
+            for (proxy in proxies) {
+                try {
+                    // BluetoothProfile.connect() is a hidden API.
+                    val method = proxy.javaClass.getMethod("connect", BluetoothDevice::class.java)
+                    val ok = method.invoke(proxy, device) as? Boolean ?: false
+                    Log.i(TAG, "Bluetooth reconnect attempt via ${proxy.javaClass.simpleName}: $ok")
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun evaluatePresenceAndModes() {
+        maintainPhoneBluetooth()
         refreshPhoneConnection()
         if (_state.value.phoneLockGraceActive &&
             SystemClock.elapsedRealtime() >= phoneLockGraceUntilElapsedMs
@@ -777,7 +837,10 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
-- On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
+- On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally.
+- Voice calls can go to the main chat or to a named side chat. Use `chat.current` to see the current and next call destinations, `chat.list` for registered names, `chat.switch` (name) to choose the destination from the next call, and `chat.create` (name, select, confirmed) to create a new side chat. Switching never moves the call in progress; it applies from the next call, so tell the user to end the call and say Hey Muse again.
+- Before `chat.create`, ask the user for confirmation because creating sends a first message ("このチャットを Echo Muse での会話に使います。") into the new chat. Only pass confirmed=true after the user agrees. If the result is confirmation_required, ask and retry.
+- Use the spoken name the user chose for a side chat. Never read out thread IDs. "Main" (メイン) returns calls to the main chat."""
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
@@ -1286,6 +1349,29 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             _state.update { it.copy(setupOverrideStep = if (it.hasSdkToken) 2 else 1) }
             return
         }
+        // Build #14: fix the chat destination once, at call start. A
+        // corrupted destination file blocks the call instead of silently
+        // falling back to the main chat.
+        val chatStore = chatTargetsStore()
+        val destinationThreadId: String?
+        val destinationName: String
+        when (val loaded = chatStore?.load(pairing.ownerKey())) {
+            is ChatTargetsStore.LoadResult.Ok -> {
+                destinationThreadId = loaded.targets.threadId
+                destinationName = loaded.targets.selected
+            }
+            else -> {
+                if (memoPcm != null) memoDeliveryInProgress = false
+                _state.update {
+                    it.copy(
+                        errorSeverity = ErrorSeverity.NETWORK_WARNING,
+                        errorMessage = "通話先の設定を読み取れませんでした",
+                    )
+                }
+                return
+            }
+        }
+        activeCallChatName = destinationName
         if (memoPcm == null && !_state.value.hasMicPermission) {
             _state.update {
                 it.copy(
@@ -1576,6 +1662,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         onRemoteCleanupFailed = { failedCallId, bodyBytes ->
                             enqueuePendingEndCall(ownerKey, failedCallId, bodyBytes)
                         },
+                        threadId = destinationThreadId,
                         onEvent = { ev ->
                             if (!isCallGenActive(callGen)) return@RealtimeVoiceCall
                             when (ev) {
@@ -1663,6 +1750,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                         val vcall = RealtimeVideoCall(
                             session = session,
                             deviceId = pairing.nodeId,
+                            threadId = destinationThreadId,
                             videoSink = h264Decoder,
                             halfDuplex = true,
                             silenceTimer = silenceTimer,
@@ -2593,6 +2681,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             .put("description", "Show or clear a short text note on the Echo Show 5 ambient standby display.")
             .put("required", JSONObject().put("text", JSONObject().put("type", "string").put("description", "Note text to pin on screen, or empty string to clear.")))
             .put("optional", JSONObject())
+        fun chatCommand(description: String, required: JSONObject, optional: JSONObject) = JSONObject()
+            .put("description", description)
+            .put("required", required)
+            .put("optional", optional)
+        val nameArg = JSONObject().put("type", "string")
+            .put("description", "Spoken name of the side chat, or Main for the main chat.")
         return DeviceDescription(
             nodeId = nodeId,
             displayName = "Echo Show 5",
@@ -2601,6 +2695,26 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             modelName = "Amazon Echo Show 5 2nd Gen",
             guide = DEVICE_GUIDE_MD,
             commands = mapOf(
+                "chat.current" to chatCommand(
+                    "Report the chat destination of the current call and of the next call.",
+                    JSONObject(), JSONObject(),
+                ),
+                "chat.list" to chatCommand(
+                    "List Main and the registered side-chat names for voice calls.",
+                    JSONObject(), JSONObject(),
+                ),
+                "chat.switch" to chatCommand(
+                    "Choose the voice-call destination from the next call. The call in progress does not move.",
+                    JSONObject().put("name", nameArg), JSONObject(),
+                ),
+                "chat.create" to chatCommand(
+                    "Create a new side chat for voice calls. Requires confirmed=true after asking the user, because a first message is sent into the new chat.",
+                    JSONObject().put("name", nameArg)
+                        .put("confirmed", JSONObject().put("type", "boolean")
+                            .put("description", "True only after the user agreed to create the chat.")),
+                    JSONObject().put("select", JSONObject().put("type", "boolean")
+                        .put("description", "Also select it for the next call (default true).")),
+                ),
                 "device.health" to healthCmd,
                 "display.card" to cardCmd,
                 "audio.set_volume" to percentCommand("Set media volume to the nearest supported step. Zero mutes playback."),
@@ -2612,9 +2726,91 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         )
     }
 
+    private fun chatTargetsStore(): ChatTargetsStore? {
+        val ctx = appContext ?: return null
+        return ChatTargetsStore(File(File(ctx.filesDir, "musegadget"), "call-chats.json"))
+    }
+
+    // Build #14: chat.current / list / switch / create.
+    private suspend fun executeChatCommand(name: String, params: JSONObject, ownerKey: String): JSONObject {
+        fun err(reason: String) = JSONObject().put("ok", false).put("error", reason)
+        if (store?.pairingMatchesOwner(ownerKey) != true) return err("unpaired")
+        val chatStore = chatTargetsStore() ?: return err("device unavailable")
+        val loaded = chatStore.load(ownerKey)
+        if (loaded !is ChatTargetsStore.LoadResult.Ok) return err("chat destinations corrupted")
+        val targets = loaded.targets
+        return when (name) {
+            "chat.current" -> JSONObject().put("ok", true).put(
+                "payload",
+                JSONObject()
+                    .put("active", if (isCallActive) activeCallChatName else targets.selected)
+                    .put("next", targets.selected),
+            )
+            "chat.list" -> JSONObject().put("ok", true).put(
+                "payload",
+                JSONObject().put(
+                    "names",
+                    org.json.JSONArray(listOf(ChatTargets.MAIN) + targets.threads.keys.sorted()),
+                ).put("next", targets.selected),
+            )
+            "chat.switch" -> {
+                val dest = params.optString("name", "").trim()
+                if (dest.isEmpty()) return err("name is required")
+                val normalized = if (dest.equals("main", true) || dest == "メイン") ChatTargets.MAIN else dest
+                if (normalized != ChatTargets.MAIN && normalized !in targets.threads) {
+                    return err("unknown chat name: $dest")
+                }
+                chatStore.save(ownerKey, targets.copy(selected = normalized))
+                JSONObject().put("ok", true).put(
+                    "payload",
+                    JSONObject().put("next", normalized)
+                        .put("note", "Applies from the next call. End this call and say Hey Muse again."),
+                )
+            }
+            "chat.create" -> {
+                val dest = params.optString("name", "").trim()
+                if (dest.isEmpty()) return err("name is required")
+                if (dest.equals("main", true) || dest == "メイン") return err("Main already exists")
+                if (dest in targets.threads) return err("chat already exists: $dest")
+                if (!params.optBoolean("confirmed", false)) return err("confirmation_required")
+                val link = activeControlLink.get()
+                if (link == null || link.ownerKey != ownerKey || !link.session.isReadyAndOpen) {
+                    return err("not connected")
+                }
+                val nodeId = store?.loadPairing()?.nodeId ?: return err("unpaired")
+                val threadId = java.util.UUID.randomUUID().toString()
+                val sent = try {
+                    link.session.sendChat(
+                        "このチャットを Echo Muse での会話に使います。",
+                        threadId,
+                        nodeId,
+                    )
+                } catch (_: Exception) {
+                    false
+                }
+                if (!sent) return err("could not create chat")
+                val select = params.optBoolean("select", true)
+                val updated = targets.copy(
+                    selected = if (select) dest else targets.selected,
+                    threads = targets.threads + (dest to threadId),
+                )
+                chatStore.save(ownerKey, updated)
+                JSONObject().put("ok", true).put(
+                    "payload",
+                    JSONObject().put("created", dest).put("next", updated.selected)
+                        .put("note", "Applies from the next call. End this call and say Hey Muse again."),
+                )
+            }
+            else -> err("unknown command: $name")
+        }
+    }
+
     internal suspend fun dispatchDeviceCommand(name: String, params: JSONObject, ownerKey: String): JSONObject {
         if (commandPermissions.isPending(name, ownerKey, SystemClock.elapsedRealtime())) {
             return CommandPermissions.pendingError()
+        }
+        if (name.startsWith("chat.")) {
+            return executeChatCommand(name, params, ownerKey)
         }
         val result = executeDeviceCommand(name, params, ownerKey)
         if (result.optString("error") != CommandPermissions.REQUIRED) return result

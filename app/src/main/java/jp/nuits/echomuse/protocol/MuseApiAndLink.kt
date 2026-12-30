@@ -589,7 +589,7 @@ class DuplexNoiseStream(
 
 class LinkSession(
     private val noiseHost: String,
-    private val vmId: String,
+    val vmId: String,
     private val vmAuthToken: String,
     private val device: DeviceDescription,
     private val registerDevice: Boolean = true,
@@ -1038,6 +1038,41 @@ class LinkSession(
         } finally {
             if (sid != 0L) bufferedRequests.remove(sid)
         }
+    }
+
+    // Build #14: create a side-chat thread by sending its first message.
+    // The caller generates the thread UUID; the server must echo it back
+    // with is_thread=true, otherwise creation is treated as failed.
+    suspend fun sendChat(message: String, sessionId: String, deviceId: String): Boolean {
+        val body = JSONObject()
+            .put("message", message)
+            .put("device_id", deviceId)
+            .put("session_id", sessionId)
+            .put("device", JSONObject.NULL)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        val headers = listOf(
+            NoiseHeader("Content-Type", "application/json"),
+            NoiseHeader("x-request-id", UUID.randomUUID().toString()),
+            NoiseHeader("x-app-id", "musegadget"),
+        )
+        val (status, resp) = request("POST", "/chat/stream", body, headers, NoiseServiceType.DAEMON, 30_000L)
+        if (status !in 200..299) return false
+        val text = String(resp, Charsets.UTF_8)
+        // Response may be a single JSON object or NDJSON lines; accept any
+        // line that confirms the same session_id as a thread.
+        for (line in text.lineSequence()) {
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("{")) continue
+            val json = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
+            val candidates = listOf(json, json.optJSONObject("result") ?: JSONObject())
+            for (cand in candidates) {
+                if (cand.optString("session_id", "") == sessionId &&
+                    cand.optBoolean("is_thread", false)
+                ) return true
+            }
+        }
+        return false
     }
 
     suspend fun openStreamRequest(

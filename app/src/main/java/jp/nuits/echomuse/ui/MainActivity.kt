@@ -278,6 +278,13 @@ class MainActivity : Activity() {
     private lateinit var standbyAvatarImage: ImageView
     private lateinit var standbyAvatarVideo: TextureView
     private lateinit var standbyPrimaryTitle: TextView
+    // Build #14 standby info (weather / news / market, device-fetched)
+    private lateinit var infoWeatherView: TextView
+    private lateinit var infoWeatherSubView: TextView
+    private lateinit var infoMarketView: TextView
+    private lateinit var infoNewsView: TextView
+    private lateinit var powerSaveMarketView: TextView
+    private var standbyInfo = StandbyInfo()
 
     private lateinit var callHeaderText: TextView
     private lateinit var callLiveVideoView: TextureView
@@ -360,6 +367,7 @@ class MainActivity : Activity() {
                 renderState(st)
             }
         }
+        startStandbyInfoFetch()
         clockJob = uiScope.launch {
             while (isActive) {
                 updateClockText()
@@ -684,18 +692,33 @@ class MainActivity : Activity() {
         }
         panel.place(gear, 424, 28, 54, 54)
         val clock = FrameLayout(context).apply {
-            clockTextView = label("", 144).apply {
+            clockTextView = label("", 104).apply {
                 typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
                 letterSpacing = -0.04f
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
             }
-            place(clockTextView, 0, 0, 420, 170)
+            place(clockTextView, 0, 0, 420, 124)
             dateTextView = label("", 26).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-            place(dateTextView, 9, 157, 410, 42)
+            place(dateTextView, 9, 118, 410, 40)
             pinnedNoticeView = label("", 17).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
-            place(pinnedNoticeView, 9, 200, 426, 56)
+            place(pinnedNoticeView, 9, 156, 426, 30)
         }
-        panel.place(clock, 35, 105, 440, 256)
+        panel.place(clock, 35, 82, 440, 190)
+        // Build #14: weather / market / news under the clock (standby only).
+        infoWeatherView = label("", 23, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        panel.place(infoWeatherView, 44, 262, 440, 32)
+        infoWeatherSubView = label("", 17).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setTextColor(0xFFB4C1DF.toInt())
+        }
+        panel.place(infoWeatherSubView, 44, 294, 440, 26)
+        infoMarketView = label("", 21, true).apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL }
+        panel.place(infoMarketView, 44, 320, 440, 30)
+        infoNewsView = label("", 18).apply {
+            gravity = Gravity.START or Gravity.TOP
+            setLineSpacing(2f, 1f)
+        }
+        panel.place(infoNewsView, 44, 352, 440, 68)
         clock.pivotY = 105f
         clock.pivotX = 172f
         val portrait = FrameLayout(context).apply {
@@ -730,7 +753,7 @@ class MainActivity : Activity() {
             setTextColor(ink)
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
-        panel.place(talk, 40, 372, 438, 74)
+        panel.place(talk, 40, 424, 438, 50)
         walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, brand))
     }
 
@@ -755,7 +778,10 @@ class MainActivity : Activity() {
         powerSaveContent.place(powerSaveDate, 0, 158, 560, 46)
         powerSaveNote = label("", 26).apply { setTextColor(0xCCFFFFFF.toInt()) }
         powerSaveContent.place(powerSaveNote, 0, 210, 560, 44)
-        place(powerSaveContent, 200, 90, 560, 260)
+        // Build #14: CME Nikkei futures + USD/JPY also on power-save screen.
+        powerSaveMarketView = label("", 24).apply { setTextColor(0xB3FFFFFF.toInt()) }
+        powerSaveContent.place(powerSaveMarketView, 0, 258, 560, 36)
+        place(powerSaveContent, 200, 80, 560, 300)
         setOnClickListener { onPowerSaveTap() }
         setOnLongClickListener {
             // Long-press opens settings when changes are allowed.
@@ -1140,6 +1166,49 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("キャンセル", null)
             .show()
+    }
+
+    // Build #14: device-direct fetching. Market every minute, weather and
+    // news every 10 minutes. Failures keep the last value; before the first
+    // success a plain "cannot fetch" line is shown instead of dummy data.
+    private fun startStandbyInfoFetch() {
+        uiScope.launch {
+            var tick = 0
+            while (isActive) {
+                val needSlow = tick % 10 == 0
+                val fetched = withContext(Dispatchers.IO) {
+                    val market = StandbyInfoFetcher.fetchMarket()
+                    val weather = if (needSlow) StandbyInfoFetcher.fetchWeather() else null
+                    val news = if (needSlow) StandbyInfoFetcher.fetchNews() else null
+                    Triple(market, weather, news)
+                }
+                var info = standbyInfo
+                fetched.first?.let { info = info.copy(marketLine = it.first, marketSubLine = it.second) }
+                fetched.second?.let { info = info.copy(weatherLine = it.first, weatherSubLine = it.second) }
+                fetched.third?.let { info = info.copy(newsLines = it) }
+                if (info.weatherLine.isEmpty() && needSlow) {
+                    info = info.copy(weatherLine = "天気を取得できません")
+                }
+                if (info.marketLine.isEmpty()) {
+                    info = info.copy(marketLine = "CME日経 --　ドル円 --")
+                }
+                standbyInfo = info
+                renderStandbyInfo()
+                tick++
+                delay(60_000L)
+            }
+        }
+    }
+
+    private fun renderStandbyInfo() {
+        if (!::infoWeatherView.isInitialized) return
+        infoWeatherView.text = standbyInfo.weatherLine
+        infoWeatherSubView.text = standbyInfo.weatherSubLine
+        infoMarketView.text = standbyInfo.marketLine
+        infoNewsView.text = standbyInfo.newsLines.joinToString("\n")
+        if (::powerSaveMarketView.isInitialized) {
+            powerSaveMarketView.text = standbyInfo.marketLine
+        }
     }
 
     private fun updateClockText() {
